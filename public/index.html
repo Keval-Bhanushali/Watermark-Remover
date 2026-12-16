@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Gemini ClearStudio Pro — Watermark, Quality &amp; Background Studio</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="studio-shell">
+    <!-- Top Bar -->
+    <header class="studio-header">
+      <div class="brand-group">
+        <div class="brand-logo" aria-hidden="true">✦</div>
+        <div>
+          <h1>Gemini ClearStudio <span class="pro-tag">PRO</span></h1>
+          <p class="tagline">Watermark Removal • Auto Text/Color/Sharpness Enhancer • Smart Format &amp; BG Studio</p>
+        </div>
+      </div>
+      <div class="header-pills">
+        <span class="chip chip-cyan">Auto Enhance ON</span>
+        <span class="chip chip-blue">WebP → JPG</span>
+        <span class="chip chip-emerald">BG Remove → PNG</span>
+      </div>
+    </header>
+
+    <!-- Compact Upload & Media Strip -->
+    <section class="upload-bar" id="dropzone">
+      <input type="file" id="fileInput" multiple accept="image/*,video/*" hidden />
+      <div class="upload-bar-main">
+        <div class="upload-prompt">
+          <strong>Drop Images or Long Videos</strong>
+          <span>PNG, JPG, WebP (auto → JPG), TIFF • MP4, MOV, MKV, WebM</span>
+        </div>
+        <div class="upload-actions">
+          <button type="button" class="btn btn-primary" id="browseUploadBtn">Upload Files</button>
+          <button type="button" class="btn btn-secondary" id="nativePickBtn">Pick Local File (Zero-Copy)</button>
+        </div>
+        <div class="path-loader">
+          <input type="text" id="localPathInput" placeholder="/path/to/video_or_image..." />
+          <button type="button" class="btn btn-ghost" id="loadPathBtn">Load</button>
+        </div>
+      </div>
+
+      <div id="queueFilesWrap" class="queue-strip hidden">
+        <div class="queue-label">Queue (<span id="fileCount">0</span>):</div>
+        <ul id="fileList" class="queue-pills"></ul>
+        <button type="button" class="btn btn-xs btn-ghost" id="clearQueueBtn">Clear</button>
+      </div>
+    </section>
+
+    <!-- Main 2-Column Studio Stage + Inspector -->
+    <main class="studio-main">
+      <!-- Viewport Stage -->
+      <section class="viewport-card">
+        <div class="viewport-header">
+          <div class="tab-bar" role="tablist">
+            <button type="button" class="tab-btn active" data-view="full">Full Frame Compare</button>
+            <button type="button" class="tab-btn" data-view="loupe">4× Watermark Loupe</button>
+            <button type="button" class="tab-btn" data-view="roi">Edit Watermark Box</button>
+          </div>
+          <div class="viewport-tools">
+            <div class="zoom-bar" id="zoomBar">
+              <button type="button" class="zoom-btn active" data-zoom="1">Fit</button>
+              <button type="button" class="zoom-btn" data-zoom="2">2× Zoom</button>
+              <button type="button" class="zoom-btn" data-zoom="4">4× Detail</button>
+            </div>
+            <div class="meta-readout" id="mediaMetaText">Load an image or video to preview</div>
+          </div>
+        </div>
+
+        <div id="videoScrubberWrap" class="scrubber-bar hidden">
+          <span>Frame Time: <strong id="tsLabel">0.0s</strong></span>
+          <input type="range" id="tsSlider" min="0" max="10" step="0.1" value="0" />
+        </div>
+
+        <!-- View 1: Full Frame Interactive Before/After Split -->
+        <div class="stage-pane" id="viewFull">
+          <div class="split-stage checkerboard" id="fullSplitStage">
+            <div class="empty-placeholder" id="emptyFull">Drop or upload a file above to inspect quality &amp; watermark removal</div>
+            <img id="fullAfterImg" class="stage-img hidden" alt="Enhanced & cleaned output" />
+            <div class="split-before-clip hidden" id="fullBeforeClip">
+              <img id="fullBeforeImg" class="stage-img" alt="Original input" />
+            </div>
+            <div class="split-line hidden" id="fullSplitLine"></div>
+            <span class="stage-badge stage-badge-left hidden" id="fullBeforeTag">Original</span>
+            <span class="stage-badge stage-badge-right hidden" id="fullAfterTag">3× Ultra HD</span>
+          </div>
+          <div class="split-controls">
+            <span>← Before (Original)</span>
+            <input type="range" id="fullSplitSlider" min="0" max="100" value="45" />
+            <span id="fullSplitRightLabel">After (Enhanced &amp; Cleaned) →</span>
+          </div>
+        </div>
+
+        <!-- View 2: 4x Zoomed Watermark Loupe -->
+        <div class="stage-pane hidden" id="viewLoupe">
+          <div class="split-stage checkerboard" id="loupeCompare">
+            <div class="empty-placeholder" id="emptyLoupe">Waiting for preview...</div>
+            <img id="loupeAfter" class="stage-img pixelated hidden" alt="After removal" />
+            <div class="split-before-clip hidden" id="loupeBeforeClip">
+              <img id="loupeBefore" class="stage-img pixelated" alt="Before removal" />
+            </div>
+            <div class="split-line hidden" id="loupeDivider"></div>
+          </div>
+          <div class="split-controls">
+            <span>← Original Watermark</span>
+            <input type="range" id="splitSlider" min="0" max="100" value="50" />
+            <span>Cleaned Corner →</span>
+          </div>
+        </div>
+
+        <!-- View 3: ROI Box Selector Canvas -->
+        <div class="stage-pane hidden" id="viewRoi">
+          <div class="split-stage">
+            <canvas id="fullCanvas"></canvas>
+            <div class="empty-placeholder" id="emptyStage">Click &amp; drag across any corner to reposition watermark ROI</div>
+          </div>
+          <div class="split-controls">
+            <span>Click and drag anywhere on the preview to set custom watermark coordinates</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Studio Inspector -->
+      <aside class="inspector-col">
+        <!-- 1. Watermark Removal -->
+        <div class="inspector-card">
+          <div class="card-title-row">
+            <h3>1. Watermark Removal</h3>
+            <span class="status-pill" id="detectBadge">Idle</span>
+          </div>
+
+          <label class="field">
+            <span>Removal Mode</span>
+            <select id="modeSelect">
+              <option value="auto">Auto-Detect (Best Complete Removal)</option>
+              <option value="sparkle-inpaint">Tight Sparkle-Shape Removal (100% Clean Video)</option>
+              <option value="reverse-alpha">Reverse Alpha Only (Pure Math)</option>
+              <option value="inpaint">Custom Box Inpaint (Veo / Text / Any Box)</option>
+              <option value="none">Keep As-Is (Enhance / Convert Only)</option>
+            </select>
+          </label>
+
+          <div class="coords-2x2">
+            <label class="field"><span>X (px)</span><input type="number" id="coordX" min="0" step="1" /></label>
+            <label class="field"><span>Y (px)</span><input type="number" id="coordY" min="0" step="1" /></label>
+            <label class="field"><span>Width / Size</span><input type="number" id="coordW" min="4" step="1" /></label>
+            <label class="field"><span>Height</span><input type="number" id="coordH" min="4" step="1" /></label>
+          </div>
+
+          <label class="field">
+            <span>Alpha Strength: <strong id="gainVal">1.00</strong></span>
+            <input type="range" id="gainSlider" min="0.40" max="2.00" step="0.02" value="1.00" />
+          </label>
+
+          <div class="check-row">
+            <label class="toggle"><input type="checkbox" id="deRingCheck" /><span>Edge De-ring</span></label>
+            <label class="toggle"><input type="checkbox" id="forceCheck" /><span>Force on low confidence</span></label>
+          </div>
+        </div>
+
+        <!-- 2. Automatic Quality Enhancer -->
+        <div class="inspector-card">
+          <div class="card-title-row">
+            <h3>2. Auto Quality Enhancer</h3>
+            <span class="status-pill ok" id="enhanceBadge">Auto ON</span>
+          </div>
+
+          <label class="switch-row">
+            <input type="checkbox" id="autoEnhanceCheck" checked />
+            <span>Improve text clarity, colors, sharpness &amp; brightness automatically</span>
+          </label>
+
+          <div class="two-col-fields">
+            <label class="field">
+              <span>Enhance Level</span>
+              <select id="enhanceStrengthSelect">
+                <option value="subtle">Subtle (Natural)</option>
+                <option value="balanced" selected>Balanced (Recommended)</option>
+                <option value="vivid">Vivid &amp; Ultra Crisp</option>
+              </select>
+            </label>
+
+            <label class="field" id="upscaleWrap">
+              <span>Resolution</span>
+              <select id="upscaleSelect">
+                <option value="1">Original 1×</option>
+                <option value="2">Crisp 2× HD Upscale</option>
+                <option value="3" selected>Crisp 3× Ultra HD Upscale</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
+        <!-- 3. Background Removal & Smart Format -->
+        <div class="inspector-card">
+          <div class="card-title-row">
+            <h3>3. Background &amp; Output Format</h3>
+            <span class="status-pill blue" id="outputExtBadge">Output: AUTO</span>
+          </div>
+
+          <div id="bgRemoveWrap">
+            <label class="switch-row">
+              <input type="checkbox" id="removeBgCheck" />
+              <span>Remove Background (Auto converts to transparent PNG)</span>
+            </label>
+          </div>
+
+          <label class="field" id="imageQualityWrap">
+            <span>Image Output Format</span>
+            <select id="imageQualitySelect">
+              <option value="auto" selected>Auto Smart Rule (WebP → JPG • BG Remove → PNG)</option>
+              <option value="jpeg">Force JPG (Quality 100 • 4:4:4)</option>
+              <option value="png">Force Lossless PNG</option>
+            </select>
+          </label>
+
+          <label class="field hidden" id="videoPresetWrap">
+            <span>Video Encoding Quality</span>
+            <select id="videoPresetSelect">
+              <option value="visually-lossless">Visually Lossless (CRF 14 + Audio Copy)</option>
+              <option value="hardware-fast">Apple Hardware Fast (VideoToolbox 150+ FPS)</option>
+              <option value="lossless">True Lossless (QP 0 / FFV1 / ProRes)</option>
+              <option value="match-source">Match Source Codec (High Precision)</option>
+            </select>
+          </label>
+
+          <label class="field hidden" id="videoTimeRangesWrap">
+            <span>Optional Active Time Ranges (sec, e.g. <code>0-12, 45-90</code>)</span>
+            <input type="text" id="timeRangesInput" placeholder="Leave empty for entire video" />
+          </label>
+        </div>
+
+        <!-- Actions -->
+        <div class="cta-stack">
+          <button type="button" class="btn btn-primary btn-lg" id="processBtn" disabled>Enhance &amp; Clean File</button>
+          <div class="cta-sub">
+            <button type="button" class="btn btn-secondary" id="refreshPreviewBtn" disabled>Refresh Preview</button>
+            <button type="button" class="btn btn-accent hidden" id="processAllBtn">Process All Batch</button>
+          </div>
+        </div>
+      </aside>
+    </main>
+
+    <!-- Jobs Dock -->
+    <section class="jobs-dock">
+      <div class="card-title-row">
+        <h3>Export Queue &amp; Quality Reports</h3>
+        <span class="status-pill" id="completedCountPill">0 Ready</span>
+      </div>
+      <div class="jobs-toolbar">
+        <button type="button" class="btn btn-accent" id="downloadAllBtn" disabled>Download All (0)</button>
+        <button type="button" class="btn btn-ghost btn-xs" id="clearCompletedBtn">Clear List</button>
+      </div>
+      <div id="jobsList" class="jobs-grid">
+        <div class="empty-jobs">No active or completed jobs yet.</div>
+      </div>
+    </section>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
