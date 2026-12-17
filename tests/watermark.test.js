@@ -1209,3 +1209,75 @@ test('processImageFile preserves transparent PNG alpha, runs QA checks, and repo
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('detectAllGeminiWatermarks catches straddling white-label/dark-stripe 48x48 watermark when top quadrants clip white', async () => {
+  const W = 896;
+  const H = 1120;
+  const rgba = new Uint8ClampedArray(W * H * 4);
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const i = (y * W + x) * 4;
+      let r = 248, g = 244, b = 232; // Cream background
+      if (x >= 590 && x <= 798 && y >= 650 && y <= 1045) {
+        if (y < 997) {
+          r = 252; g = 253; b = 252; // Bright white bottle label top
+        } else if (y < 1005) {
+          r = 72; g = 122; b = 52; // Light green stripe
+        } else if (y < 1013) {
+          r = 42; g = 22; b = 10; // Dark brown stripe
+        } else {
+          r = 10; g = 92; b = 22; // Deep green bottle bottom
+        }
+      }
+      rgba[i] = r;
+      rgba[i + 1] = g;
+      rgba[i + 2] = b;
+      rgba[i + 3] = 255;
+    }
+  }
+
+  const original = new Uint8ClampedArray(rgba);
+  const alphaMap = await getGeminiAlphaMap(48, '96-20260520');
+  const wmX = W - 96 - 48; // 752
+  const wmY = H - 96 - 48; // 976
+  const region = { x: wmX, y: wmY, width: 48, height: 48, alphaGain: 0.92 };
+  applySyntheticWatermark(rgba, W, H, region, alphaMap, 255);
+
+  const det = await detectAllGeminiWatermarks(rgba, W, H, { autoGain: true });
+  assert.equal(det.detected, true);
+  assert.equal(det.detections.length, 1);
+  const hit = det.detections[0];
+  assert.ok(Math.abs(hit.config.x - wmX) <= 2, `Expected x near ${wmX}, got ${hit.config.x}`);
+  assert.ok(Math.abs(hit.config.y - wmY) <= 2, `Expected y near ${wmY}, got ${hit.config.y}`);
+  assert.ok(hit.config.logoSize >= 46 && hit.config.logoSize <= 48, `Expected size ~48, got ${hit.config.logoSize}`);
+
+  applyReverseAlpha(rgba, W, H, hit.config, hit.alphaMap, hit.config.logoValue ?? 255, { postDeRing: true });
+  const report = computePreservationReport(original, rgba, W, H, {
+    x: hit.config.x,
+    y: hit.config.y,
+    width: hit.config.logoSize,
+    height: hit.config.logoSize
+  });
+  assert.equal(report.outsideModifiedPixels, 0);
+  assert.equal(report.outsidePsnr, 'Infinity (Bit-Exact)');
+
+  let sse = 0;
+  let botMaxDiff = 0;
+  let sampleCount = 0;
+  for (let y = hit.config.y; y < hit.config.y + hit.config.logoSize; y++) {
+    for (let x = hit.config.x; x < hit.config.x + hit.config.logoSize; x++) {
+      const idx = (y * W + x) * 4;
+      for (let c = 0; c < 3; c++) {
+        const diff = Math.abs(rgba[idx + c] - original[idx + c]);
+        sse += diff * diff;
+        sampleCount++;
+        if (y >= 997 && diff > botMaxDiff) botMaxDiff = diff;
+      }
+    }
+  }
+  const mse = sse / sampleCount;
+  const roiPsnr = mse === 0 ? Infinity : 10 * Math.log10((255 * 255) / mse);
+  assert.ok(roiPsnr > 42, `Expected ROI PSNR > 42 dB, got ${roiPsnr}`);
+  assert.ok(botMaxDiff <= 4, `Expected bottle stripe max pixel diff <= 4, got ${botMaxDiff}`);
+});
+

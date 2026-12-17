@@ -1064,6 +1064,7 @@ export async function detectAllGeminiWatermarks(rgba, width, height, options = {
     }
   }
 
+  const catalogConfigs = getCandidateConfigs(width, height);
   for (const size of scanSizes) {
     const variant = size <= 52 ? '48' : '96';
     const { alphaMap, stats: tplStats, gradStats, tplEdges, tplSparse, gradSparse } = await getTemplateDescriptor(size, variant);
@@ -1071,6 +1072,14 @@ export async function detectAllGeminiWatermarks(rgba, width, height, options = {
 
     // Coarse spatial NCC + oriented-edge sweep (allows negative sp down to -0.45 when straddling dark/light cards)
     const peaks = [];
+    for (const cfg of catalogConfigs) {
+      if (cfg.logoSize !== size) continue;
+      const rx = width - cfg.marginRight - size - zx0;
+      const ry = height - cfg.marginBottom - size - zy0;
+      if (rx >= 0 && ry >= 0 && rx <= zoneW - size && ry <= zoneH - size) {
+        peaks.push({ rx, ry, score: 0.99 });
+      }
+    }
     for (let ry = 0; ry <= zoneH - size; ry += step) {
       for (let rx = 0; rx <= zoneW - size; rx += step) {
         const sp = nccWindow(zoneGray, zoneGraySat, rx, ry, size, tplSparse, tplStats.std);
@@ -1148,8 +1157,8 @@ export async function detectAllGeminiWatermarks(rgba, width, height, options = {
         const comb = Math.max(baseComb, oeBoost, actualFaintBoost, pairedSupport);
         if (comb > bestComb) {
           let pol = hasWhiteSparklePolarity(zoneGray, zoneW, rx, ry, size, alphaMap, true);
-          const twoStrongQuads = quadBuf.filter((q) => q >= 0.35).length >= 2 && minQ >= -0.08;
-          if (!pol && twoStrongQuads && oe >= 0.33 && gr >= 0.12 && sp >= 0.05 && hasWhiteSparklePolarity(zoneGray, zoneW, rx, ry, size, alphaMap, false)) {
+          const twoStrongQuads = quadBuf.filter((q) => q >= 0.35).length >= 2 && minQ >= -0.15;
+          if ((!pol || (pol === 'occluded' && !quadsSupport)) && twoStrongQuads && oe >= 0.33 && gr >= 0.12 && sp >= 0.05 && hasWhiteSparklePolarity(zoneGray, zoneW, rx, ry, size, alphaMap, false)) {
             pol = 'straddle';
           }
           if (pol) {
@@ -1167,6 +1176,7 @@ export async function detectAllGeminiWatermarks(rgba, width, height, options = {
         }
       };
 
+      evalFine(pk.rx, pk.ry);
       const fineStride = step >= 3 ? 2 : 1;
       for (let dy = -step; dy <= step; dy += fineStride) {
         for (let dx = -step; dx <= step; dx += fineStride) {
@@ -1174,7 +1184,9 @@ export async function detectAllGeminiWatermarks(rgba, width, height, options = {
         }
       }
       if (fineStride > 1) {
-        const anchors = [[bestPol ? bestRx : rawTopRx, bestPol ? bestRy : rawTopRy]];
+        const anchors = [[pk.rx, pk.ry]];
+        const candBest = bestPol ? [bestRx, bestRy] : [rawTopRx, rawTopRy];
+        if (candBest[0] !== pk.rx || candBest[1] !== pk.ry) anchors.push(candBest);
         if (rawTopSpRx !== anchors[0][0] || rawTopSpRy !== anchors[0][1]) {
           anchors.push([rawTopSpRx, rawTopSpRy]);
         }
@@ -1292,15 +1304,18 @@ export async function detectAllGeminiWatermarks(rgba, width, height, options = {
       : { alphaGain: 1.0, peakAlpha: 0.5, residualSpatial: 0, residualGradient: 0, clippedRatio: 0, needsInpaintFallback: false };
 
     if (options.autoGain !== false) {
-      const curErr = gainReport.penalty ?? (gainReport.residualSpatial + gainReport.residualGradient + gainReport.clippedRatio * 2);
-      const alreadyCleanStd = (k.size === 48 || k.size === 96) && gainReport.alphaGain === 1.0 && curErr <= 0.02;
+      const curErr = (gainReport.penalty ?? (gainReport.residualSpatial + gainReport.residualGradient + gainReport.clippedRatio * 2))
+        + 0.30 * (gainReport.residualGradient ?? 0)
+        + 0.35 * (gainReport.residualSpatial ?? 0);
+      const alreadyCleanStd = (k.size === 48 || k.size === 96) && gainReport.alphaGain === 1.0 && (gainReport.penalty ?? 1) <= 0.02;
       if (!alreadyCleanStd) {
         const isNonStd = !k.isPrimaryCatalog && curSize !== 48 && curSize !== 96;
-        const smallImg48 = !k.isPrimaryCatalog && curSize === 48 && Math.min(width, height) < 1200;
-        const trySizes = isNonStd
-          ? [curSize - 2, curSize, curSize + 2].filter((s) => s >= 24 && s <= zoneW && s <= zoneH)
-          : (smallImg48 ? [44, 46, 48].filter((s) => s <= zoneW && s <= zoneH) : [curSize]);
-        const tryShifts = (isNonStd || smallImg48) ? [-1, 0, 1] : [0];
+        const smallImg48 = !k.isPrimaryCatalog && (curSize === 48 || curSize === 46) && Math.min(width, height) < 1200;
+        const wideStraddle = smallImg48 || k.halfStraddleOnly;
+        const trySizes = wideStraddle
+          ? [44, 46, 48].filter((s) => s >= 24 && s <= zoneW && s <= zoneH)
+          : (isNonStd ? [curSize - 2, curSize, curSize + 2].filter((s) => s >= 24 && s <= zoneW && s <= zoneH) : [curSize]);
+        const tryShifts = wideStraddle ? [-3, -2, -1, 0, 1, 2, 3] : (isNonStd ? [-1, 0, 1] : [0]);
         const origCx = curX + curSize / 2;
         const origCy = curY + curSize / 2;
         let bestAlt = null;
@@ -1312,7 +1327,10 @@ export async function detectAllGeminiWatermarks(rgba, width, height, options = {
               const ay = Math.round(origCy - s / 2 + dy);
               if (ax < 0 || ay < 0 || ax + s > width || ay + s > height) continue;
               const altReport = analyzeAlphaGainAndResidual(rgba, width, height, ax, ay, s, altMap, 255);
-              const altErr = altReport.penalty ?? (altReport.residualSpatial + altReport.residualGradient + altReport.clippedRatio * 2);
+              if ((altReport.beforeOriented ?? 0) < (gainReport.beforeOriented ?? 0) * 0.75) continue;
+              const altErr = (altReport.penalty ?? (altReport.residualSpatial + altReport.residualGradient + altReport.clippedRatio * 2))
+                + 0.30 * (altReport.residualGradient ?? 0)
+                + 0.35 * (altReport.residualSpatial ?? 0);
               if (!altReport.needsInpaintFallback && (!bestAlt || altErr < bestAlt.err)) {
                 bestAlt = { x: ax, y: ay, size: s, map: altMap, report: altReport, err: altErr };
               }
@@ -1333,7 +1351,7 @@ export async function detectAllGeminiWatermarks(rgba, width, height, options = {
     // Post-gain false-positive guard: reject textured/specular highlights where reverse-alpha
     // creates an inverted dark star or clips dark pixels without flattening a real sparkle.
     if (!k.isPrimaryCatalog) {
-      const tinySub32Noise = curSize < 32 && Math.min(width, height) >= 700 && bestConf < 0.58;
+      const tinySub32Noise = curSize <= 32 && Math.min(width, height) >= 700 && (gainReport.alphaGain <= 0.42 || bestGr < 0.25 || bestConf < 0.68);
       const tooWeakGradient = bestGr < 0.06;
       const noiseFloorAlpha = gainReport.peakAlpha < 0.075 && bestGr < 0.18;
       const createsDarkGhost = gainReport.residualOriented < -0.30 && bestConf < 0.82;
@@ -1369,6 +1387,79 @@ export async function detectAllGeminiWatermarks(rgba, width, height, options = {
         logoValue: 255
       }
     });
+  }
+
+  // Ink-clean catalog anchor check for light paper documents where bold black text cuts across the sparkle
+  for (const cfg of catalogConfigs) {
+    if (detections.length >= maxWatermarks) break;
+    if (cfg.logoSize !== 48 && cfg.logoSize !== 96) continue;
+    const s = cfg.logoSize;
+    const ax = width - cfg.marginRight - s;
+    const ay = height - cfg.marginBottom - s;
+    if (ax < 1 || ay < 1 || ax + s + 1 > width || ay + s + 1 > height) continue;
+    const rx = ax - zx0;
+    const ry = ay - zy0;
+    if (rx < 0 || ry < 0 || rx + s > zoneW || ry + s > zoneH) continue;
+    const covered = detections.some((d) => Math.hypot((d.config.x + d.config.width / 2) - (ax + s / 2), (d.config.y + d.config.height / 2) - (ay + s / 2)) < s * 0.65);
+    if (covered) continue;
+
+    const { alphaMap: stdMap, tplEdges } = await getTemplateDescriptor(s, s <= 52 ? '48' : '96');
+    let dotClean = 0;
+    let normClean = 0;
+    const { ptR, ptC, ptGx, ptGy, ptMag, len, norm: totalEdgeNorm } = tplEdges;
+    for (let k = 0; k < len; k++) {
+      const zr = ry + ptR[k];
+      const zc = rx + ptC[k];
+      if (zr < 1 || zr >= zoneH - 1 || zc < 1 || zc >= zoneW - 1) continue;
+      const zi = zr * zoneW + zc;
+      const vMin = Math.min(zoneGray[zi], zoneGray[zi - 1], zoneGray[zi + 1], zoneGray[zi - zoneW], zoneGray[zi + zoneW]);
+      if (vMin < 0.55) continue;
+      normClean += ptMag[k];
+      dotClean += zoneWx[zi] * ptGx[k] + zoneWy[zi] * ptGy[k];
+    }
+    const oeClean = normClean >= totalEdgeNorm * 0.38 ? (dotClean / normClean) : 0;
+    if (oeClean < 0.28) continue;
+
+    let cSum = 0, cCnt = 0, oSum = 0, oCnt = 0;
+    for (let r = 0; r < s; r++) {
+      const rowBase = (ry + r) * zoneW + rx;
+      for (let c = 0; c < s; c++) {
+        const v = zoneGray[rowBase + c];
+        if (v < 0.55) continue;
+        const a = Math.abs(stdMap[r * s + c]);
+        if (a >= 0.20) { cSum += v; cCnt++; }
+        else if (a <= 0.02) { oSum += v; oCnt++; }
+      }
+    }
+    if (cCnt === 0 || oCnt === 0 || (cSum / cCnt) <= (oSum / oCnt) + 0.008) continue;
+
+    const altMap = await getGeminiAlphaMap(s, s <= 52 ? '96-20260520' : cfg.variant);
+    const rep = options.autoGain !== false
+      ? analyzeAlphaGainAndResidual(rgba, width, height, ax, ay, s, altMap, 255)
+      : { alphaGain: 1.0, peakAlpha: 0.35, beforeOriented: oeClean, residualOriented: 0, clippedRatio: 0, penalty: 0, needsInpaintFallback: false };
+    const supp = (rep.beforeOriented ?? oeClean) - Math.abs(rep.residualOriented ?? 0);
+    if (!rep.needsInpaintFallback && supp >= 0.14 && Math.abs(rep.residualOriented ?? 0) <= 0.10 && (rep.clippedRatio ?? 0) <= 0.02 && (rep.penalty ?? 0) <= 0.08) {
+      detections.push({
+        confidence: Number(Math.max(0.35, oeClean * 0.96).toFixed(4)),
+        spatialScore: Number(((cSum / cCnt) - (oSum / oCnt)).toFixed(4)),
+        gradientScore: Number(oeClean.toFixed(4)),
+        needsInpaintFallback: false,
+        peakAlpha: rep.peakAlpha,
+        alphaMap: altMap,
+        config: {
+          x: ax,
+          y: ay,
+          width: s,
+          height: s,
+          logoSize: s,
+          marginRight: cfg.marginRight,
+          marginBottom: cfg.marginBottom,
+          variant: s <= 52 ? '96-20260520' : cfg.variant,
+          alphaGain: rep.alphaGain,
+          logoValue: 255
+        }
+      });
+    }
   }
 
   const result = {

@@ -147,9 +147,10 @@ function applyMaskEdgeDeRing(rgba, imgW, imgH, region, alphaMap, alphaGain, acti
         !activeMask[(row + 1) * width + col] ||
         !activeMask[row * width + (col - 1)] ||
         !activeMask[row * width + (col + 1)];
-      const isOuterEdge = alpha <= 0.24 || isTopoEdge;
+      const isOuterEdge = alpha <= 0.22 || isTopoEdge;
+      if (isOuterEdge) continue;
       let wr = 0, wg = 0, wb = 0, wSum = 0;
-      const rad = isOuterEdge ? 2 : 1;
+      const rad = 1;
       for (let dy = -rad; dy <= rad; dy++) {
         const nr = row + dy;
         if (nr < 0 || nr >= height) continue;
@@ -162,10 +163,7 @@ function applyMaskEdgeDeRing(rgba, imgW, imgH, region, alphaMap, alphaGain, acti
           const dg = copy[nIdx + 1] - cg;
           const db = copy[nIdx + 2] - cb;
           const colorDist2 = (dr * dr + dg * dg + db * db) / 3;
-          let w = Math.exp(-colorDist2 / (2 * 24 * 24));
-          if (isOuterEdge && !activeMask[nMaskIdx]) {
-            w *= 3.0;
-          }
+          const w = Math.exp(-colorDist2 / (2 * 24 * 24));
           wr += copy[nIdx] * w;
           wg += copy[nIdx + 1] * w;
           wb += copy[nIdx + 2] * w;
@@ -174,12 +172,139 @@ function applyMaskEdgeDeRing(rgba, imgW, imgH, region, alphaMap, alphaGain, acti
       }
 
       if (wSum > 0) {
-        const blend = isOuterEdge ? 0.72 : Math.min(0.45, alpha * 0.55);
+        const blend = Math.min(0.35, alpha * 0.45);
         const outIdx = (iy * imgW + ix) * 4;
         rgba[outIdx] = clampByte(cr * (1 - blend) + (wr / wSum) * blend);
         rgba[outIdx + 1] = clampByte(cg * (1 - blend) + (wg / wSum) * blend);
         rgba[outIdx + 2] = clampByte(cb * (1 - blend) + (wb / wSum) * blend);
       }
+    }
+  }
+
+  // Gradient-slope contour de-ringing strictly along the thin transition rim inside `region`,
+  // reading clean context up to 4px outside `region` while writing strictly inside `region` (preserving outside bit-exactness).
+  let maxRaw = 0;
+  for (let i = 0; i < alphaMap.length; i++) {
+    const a = Math.abs(alphaMap[i]);
+    if (a > maxRaw) maxRaw = a;
+  }
+  const coreThresh = Math.min(maxRaw * 0.88, 0.35);
+  const pad = 4;
+  const x0 = Math.max(0, x - pad);
+  const y0 = Math.max(0, y - pad);
+  const x1 = Math.min(imgW, x + width + pad);
+  const y1 = Math.min(imgH, y + height + pad);
+  const bw = x1 - x0;
+  const bh = y1 - y0;
+
+  const getA = (gx, gy) => {
+    const r = gy - y;
+    const c = gx - x;
+    if (r < 0 || r >= height || c < 0 || c >= width) return 0;
+    return Math.abs(alphaMap[r * width + c]);
+  };
+
+  const rim = new Uint8Array(bw * bh);
+  for (let py = 1; py < bh - 1; py++) {
+    const gy = y0 + py;
+    for (let px = 1; px < bw - 1; px++) {
+      const gx = x0 + px;
+      let aMin = 1;
+      let aMax = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const a = getA(gx + dx, gy + dy);
+          if (a < aMin) aMin = a;
+          if (a > aMax) aMax = a;
+        }
+      }
+      if (aMax - aMin >= 0.04) {
+        for (let dy = -1; dy <= 1; dy++) {
+          const ny = py + dy;
+          if (ny < 0 || ny >= bh) continue;
+          for (let dx = -1; dx <= 1; dx++) {
+            const nx = px + dx;
+            if (nx < 0 || nx >= bw) continue;
+            if (getA(x0 + nx, y0 + ny) <= coreThresh) {
+              rim[ny * bw + nx] = 1;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const snap2 = new Uint8ClampedArray(bw * bh * 4);
+  for (let py = 0; py < bh; py++) {
+    for (let px = 0; px < bw; px++) {
+      const src = ((y0 + py) * imgW + (x0 + px)) * 4;
+      const dst = (py * bw + px) * 4;
+      snap2[dst] = rgba[src];
+      snap2[dst + 1] = rgba[src + 1];
+      snap2[dst + 2] = rgba[src + 2];
+      snap2[dst + 3] = rgba[src + 3];
+    }
+  }
+
+  const dirs = [[1, 0], [0, 1], [1, 1], [1, -1]];
+  for (let r = 0; r < height; r++) {
+    const iy = y + r;
+    if (iy < 0 || iy >= imgH) continue;
+    const py = iy - y0;
+    for (let c = 0; c < width; c++) {
+      const ix = x + c;
+      if (ix < 0 || ix >= imgW) continue;
+      const px = ix - x0;
+      if (!rim[py * bw + px]) continue;
+
+      const si = (py * bw + px) * 4;
+      if (snap2[si + 3] === 0) continue;
+
+      let bestScore = Infinity;
+      let bestRgb = null;
+      let bestPairDiff = Infinity;
+
+      for (const [dx, dy] of dirs) {
+        let nx = -1, ny = -1, ppx = -1, ppy = -1, dNeg = 0, dPos = 0;
+        for (let k = 1; k <= 14; k++) {
+          const tx = px - dx * k, ty = py - dy * k;
+          if (tx < 0 || tx >= bw || ty < 0 || ty >= bh) break;
+          if (!rim[ty * bw + tx]) { nx = tx; ny = ty; dNeg = k; break; }
+        }
+        for (let k = 1; k <= 14; k++) {
+          const tx = px + dx * k, ty = py + dy * k;
+          if (tx < 0 || tx >= bw || ty < 0 || ty >= bh) break;
+          if (!rim[ty * bw + tx]) { ppx = tx; ppy = ty; dPos = k; break; }
+        }
+        if (nx < 0 || ppx < 0) continue;
+
+        const ni = (ny * bw + nx) * 4;
+        const pi = (ppy * bw + ppx) * 4;
+        const pairDiff = Math.abs(snap2[ni] - snap2[pi]) + Math.abs(snap2[ni + 1] - snap2[pi + 1]) + Math.abs(snap2[ni + 2] - snap2[pi + 2]);
+        const score = pairDiff + (dNeg + dPos) * 2.5;
+        if (score < bestScore) {
+          bestScore = score;
+          bestPairDiff = pairDiff;
+          const wN = dPos / (dNeg + dPos);
+          const wP = dNeg / (dNeg + dPos);
+          bestRgb = [
+            snap2[ni] * wN + snap2[pi] * wP,
+            snap2[ni + 1] * wN + snap2[pi + 1] * wP,
+            snap2[ni + 2] * wN + snap2[pi + 2] * wP
+          ];
+        }
+      }
+
+      if (!bestRgb || bestPairDiff > 55) continue;
+      const curLum = 0.2126 * snap2[si] + 0.7152 * snap2[si + 1] + 0.0722 * snap2[si + 2];
+      const refLum = 0.2126 * bestRgb[0] + 0.7152 * bestRgb[1] + 0.0722 * bestRgb[2];
+      // Protect foreground dark text ink and thin bright foreground details (e.g. rope) whose contrast exceeds codec halos
+      if (Math.abs(curLum - refLum) > 42 || (curLum < 140 && refLum > 190)) continue;
+
+      const oi = (iy * imgW + ix) * 4;
+      rgba[oi] = clampByte(bestRgb[0]);
+      rgba[oi + 1] = clampByte(bestRgb[1]);
+      rgba[oi + 2] = clampByte(bestRgb[2]);
     }
   }
 }
