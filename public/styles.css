@@ -168,6 +168,12 @@ body {
   gap: 8px;
   overflow-x: auto;
   flex: 1;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.queue-pills::-webkit-scrollbar {
+  display: none;
 }
 
 .file-item {
