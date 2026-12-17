@@ -173,7 +173,7 @@ async function applyWatermarkStage(working, width, height, metaFormat, options =
       detected: false,
       count: 0,
       confidence: multi.primary?.confidence ?? 0,
-      reason: 'No Gemini watermark detected with sufficient confidence.'
+      reason: 'No watermark detected above confidence threshold (not proof image is watermark-free).'
     };
     return { appliedMode, region: null, detectionInfo };
   }
@@ -194,9 +194,11 @@ async function applyWatermarkStage(working, width, height, metaFormat, options =
     const useSparkleInpaint = mode === 'auto' && t.needsInpaintFallback;
 
     let appliedBox = t.config;
+    let inpaintStatus = null;
     if (useSparkleInpaint) {
       const { mask, bounds } = buildSparkleMask(width, height, t.config, t.alphaMap, { dilatePx: 2 });
-      inpaintMaskedRegion(working, width, height, mask, bounds, { iterations: 48 });
+      const inpaintRes = inpaintMaskedRegion(working, width, height, mask, bounds, { iterations: 48 });
+      inpaintStatus = inpaintRes.status || 'ok';
       appliedBox = bounds;
     } else {
       applyReverseAlpha(working, width, height, t.config, t.alphaMap, {
@@ -205,7 +207,7 @@ async function applyWatermarkStage(working, width, height, metaFormat, options =
         deRing: options.deRing ?? (metaFormat === 'jpeg' || metaFormat === 'webp' || (t.config.logoSize !== 48 && t.config.logoSize !== 96))
       });
     }
-    removedRegions.push({ ...t.config, ...appliedBox, confidence: t.confidence, inpainted: useSparkleInpaint });
+    removedRegions.push({ ...t.config, ...appliedBox, confidence: t.confidence, inpainted: useSparkleInpaint, ...(inpaintStatus ? { inpaintStatus } : {}) });
   }
 
   region = unionRegions(removedRegions);
@@ -232,6 +234,62 @@ function unionRegions(regions) {
     if (r.y + r.height > maxY) maxY = r.y + r.height;
   }
   return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+}
+
+export const IMAGE_STATUS = {
+  PROCESSED: 'processed',
+  SKIPPED: 'skipped',
+  DETECTION_UNCERTAIN: 'detection_uncertain',
+  MANUAL_REVIEW_REQUIRED: 'manual_review_required',
+  PROCESSING_FAILED: 'processing_failed'
+};
+
+async function validateProcessedOutput(outputPath, expectedWidth, expectedHeight, targetFormat, hadAlpha, preservation, metadataPreserved) {
+  try {
+    const stat = await fs.stat(outputPath);
+    if (!stat || stat.size <= 0) {
+      return { passed: false, fileValid: false, reason: 'Output file is empty.' };
+    }
+    const outMeta = await sharp(outputPath, { failOn: 'none' }).metadata();
+    const dimensionsMatch = outMeta.width === expectedWidth && outMeta.height === expectedHeight;
+    const expectedChannels = targetFormat === 'jpeg' ? 3 : (hadAlpha ? 4 : 3);
+    const channelIntegrity = targetFormat === 'jpeg'
+      ? outMeta.channels === 3
+      : (hadAlpha ? Boolean(outMeta.hasAlpha) : outMeta.channels >= 3);
+    const outsideBitExact = preservation ? preservation.outsideModifiedPixels === 0 : true;
+    const passed = dimensionsMatch && channelIntegrity && outsideBitExact;
+    return {
+      passed,
+      fileValid: true,
+      dimensionsMatch,
+      expectedDimensions: `${expectedWidth}x${expectedHeight}`,
+      actualDimensions: `${outMeta.width}x${outMeta.height}`,
+      channelIntegrity,
+      expectedChannels,
+      actualChannels: outMeta.channels,
+      outsideBitExact,
+      metadataPreserved,
+      reason: passed ? 'All QA checks passed.' : 'One or more QA checks failed.'
+    };
+  } catch (err) {
+    return { passed: false, fileValid: false, reason: err?.message || 'Failed to validate output file.' };
+  }
+}
+
+function resolveImageStatus(appliedMode, detectionInfo, hadOverlayFailure, qa) {
+  if (!qa.passed && (!qa.fileValid || !qa.dimensionsMatch || !qa.channelIntegrity)) {
+    return IMAGE_STATUS.PROCESSING_FAILED;
+  }
+  if (hadOverlayFailure || !qa.outsideBitExact) {
+    return IMAGE_STATUS.MANUAL_REVIEW_REQUIRED;
+  }
+  if (appliedMode === 'skipped-clean') {
+    return IMAGE_STATUS.SKIPPED;
+  }
+  if (detectionInfo?.detected && (detectionInfo.confidence ?? 0) < 0.42) {
+    return IMAGE_STATUS.DETECTION_UNCERTAIN;
+  }
+  return IMAGE_STATUS.PROCESSED;
 }
 
 /**
@@ -308,8 +366,24 @@ export async function processImageFile(inputPath, outputPath, options = {}) {
   }
 
   const outStat = await fs.stat(outputPath);
+  const hadAlpha = targetFormat !== 'jpeg' && (Boolean(meta.hasAlpha) || options.removeBackground === true);
+  const metadataPreserved = options.preserveMetadata !== false;
+  const qa = await validateProcessedOutput(
+    outputPath,
+    width,
+    height,
+    targetFormat,
+    hadAlpha,
+    preservation,
+    metadataPreserved
+  );
+  const hadOverlayFailure = Boolean(
+    detectionInfo?.regions?.some((r) => r.inpaintStatus && r.inpaintStatus !== 'ok')
+  );
+  const status = resolveImageStatus(appliedMode, detectionInfo, hadOverlayFailure, qa);
 
   return {
+    status,
     outputPath,
     inputFormat: meta.format,
     targetFormat,
@@ -321,6 +395,7 @@ export async function processImageFile(inputPath, outputPath, options = {}) {
     bgRemovalInfo,
     enhanced: enhanceRes.applied,
     preservation,
+    qa,
     outputBytes: outStat.size
   };
 }

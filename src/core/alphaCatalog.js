@@ -1105,6 +1105,7 @@ export async function detectAllGeminiWatermarks(rgba, width, height, options = {
       let bestGr = 0;
       let bestOe = 0;
       let bestQuadsOk = false;
+      let bestTwoStrongQuads = false;
       let bestMinQuad = -1;
       let bestPol = false;
       let rawTopRx = pk.rx;
@@ -1143,15 +1144,21 @@ export async function detectAllGeminiWatermarks(rgba, width, height, options = {
         const gr = nccWindow(zoneGrad, zoneGradSat, rx, ry, size, gradSparse, gradStats.std);
         const baseComb = 0.55 * spPos + 0.45 * Math.max(0, gr);
         const actualFaintBoost = (faintCreamBoost > 0 && gr >= 0.08) ? faintCreamBoost : 0;
-        const comb = Math.max(baseComb, oe >= 0.36 ? oe * 0.96 : 0, actualFaintBoost, pairedSupport);
+        const oeBoost = (oe >= 0.36 || (oe >= 0.32 && gr >= 0.12 && sp >= 0.05)) ? oe * 0.96 : 0;
+        const comb = Math.max(baseComb, oeBoost, actualFaintBoost, pairedSupport);
         if (comb > bestComb) {
-          const pol = hasWhiteSparklePolarity(zoneGray, zoneW, rx, ry, size, alphaMap, true);
+          let pol = hasWhiteSparklePolarity(zoneGray, zoneW, rx, ry, size, alphaMap, true);
+          const twoStrongQuads = quadBuf.filter((q) => q >= 0.35).length >= 2 && minQ >= -0.08;
+          if (!pol && twoStrongQuads && oe >= 0.33 && gr >= 0.12 && sp >= 0.05 && hasWhiteSparklePolarity(zoneGray, zoneW, rx, ry, size, alphaMap, false)) {
+            pol = 'straddle';
+          }
           if (pol) {
             bestComb = comb;
             bestSp = sp;
             bestGr = gr;
             bestOe = oe;
             bestQuadsOk = hasFourQuadrantEdgeSupport(quadBuf);
+            bestTwoStrongQuads = twoStrongQuads;
             bestMinQuad = minQ;
             bestPol = pol;
             bestRx = rx;
@@ -1185,12 +1192,13 @@ export async function detectAllGeminiWatermarks(rgba, width, height, options = {
       const occludedNeedsStrongEdge = bestPol !== 'occluded' || (bestQuadsOk && bestMinQuad >= 0.24 && bestGr >= 0.16);
       const passesStandard = occludedNeedsStrongEdge && bestComb >= minAccept && bestSp >= 0.30 && bestGr >= 0.28 && bestOe >= 0.28;
       // Oriented edge detection with clean black-ink-filtered 4-arm & 4-quadrant checks handles card borders & dense surrounding text
-      const passesOriented = occludedNeedsStrongEdge && bestQuadsOk && bestOe >= 0.38 && bestSp >= -0.45 && bestGr >= 0.05 && bestComb >= minAccept;
+      const passesOriented = occludedNeedsStrongEdge && bestQuadsOk && ((bestOe >= 0.38 && bestSp >= -0.45 && bestGr >= 0.05) || (bestOe >= 0.32 && bestGr >= 0.12 && bestSp >= 0.05)) && bestComb >= minAccept;
+      const passesStraddlingHalf = !bestQuadsOk && bestPol !== 'occluded' && bestTwoStrongQuads && bestOe >= 0.33 && bestGr >= 0.12 && bestSp >= 0.05 && bestComb >= minAccept;
       const passesUltraBrightFaint = bestPol !== 'occluded' && bestComb >= minAccept && (
         (bestSp >= 0.42 && bestOe >= 0.23 && bestMinQuad >= 0.14 && bestGr >= 0.08) ||
         (bestQuadsOk && bestMinQuad >= 0.22 && bestSp >= 0.34 && bestOe >= 0.29)
       );
-      if (passesStandard || passesOriented || passesUltraBrightFaint) {
+      if (passesStandard || passesOriented || passesStraddlingHalf || passesUltraBrightFaint) {
         acceptedLocal.push({ rx: bestRx, ry: bestRy });
         rawCandidates.push({
           x: zx0 + bestRx,
@@ -1201,7 +1209,8 @@ export async function detectAllGeminiWatermarks(rgba, width, height, options = {
           combined: Number(bestComb.toFixed(4)),
           spatialScore: Number(bestSp.toFixed(4)),
           gradientScore: Number(bestGr.toFixed(4)),
-          isPrimaryCatalog: false
+          isPrimaryCatalog: false,
+          halfStraddleOnly: passesStraddlingHalf && !passesStandard && !passesOriented && !passesUltraBrightFaint
         });
       }
     }
@@ -1287,10 +1296,11 @@ export async function detectAllGeminiWatermarks(rgba, width, height, options = {
       const alreadyCleanStd = (k.size === 48 || k.size === 96) && gainReport.alphaGain === 1.0 && curErr <= 0.02;
       if (!alreadyCleanStd) {
         const isNonStd = !k.isPrimaryCatalog && curSize !== 48 && curSize !== 96;
+        const smallImg48 = !k.isPrimaryCatalog && curSize === 48 && Math.min(width, height) < 1200;
         const trySizes = isNonStd
-          ? [curSize, curSize + 2].filter((s) => s >= 24 && s <= zoneW && s <= zoneH)
-          : [curSize];
-        const tryShifts = isNonStd ? [-1, 0, 1] : [0];
+          ? [curSize - 2, curSize, curSize + 2].filter((s) => s >= 24 && s <= zoneW && s <= zoneH)
+          : (smallImg48 ? [44, 46, 48].filter((s) => s <= zoneW && s <= zoneH) : [curSize]);
+        const tryShifts = (isNonStd || smallImg48) ? [-1, 0, 1] : [0];
         const origCx = curX + curSize / 2;
         const origCy = curY + curSize / 2;
         let bestAlt = null;
@@ -1329,7 +1339,12 @@ export async function detectAllGeminiWatermarks(rgba, width, height, options = {
       const createsDarkGhost = gainReport.residualOriented < -0.30 && bestConf < 0.82;
       const weakGradHighClip = bestGr < 0.12 && (gainReport.clippedRatio > 0.12 || gainReport.residualOriented < -0.18);
       const unexplainedPatch = (gainReport.penalty ?? 0) > 0.85 && bestConf < 0.75;
-      if (tinySub32Noise || tooWeakGradient || noiseFloorAlpha || createsDarkGhost || weakGradHighClip || unexplainedPatch) {
+      const halfStraddleFailed = k.halfStraddleOnly && (
+        ((gainReport.beforeOriented ?? 0) - Math.abs(gainReport.residualOriented)) < 0.18 ||
+        Math.abs(gainReport.residualOriented) > 0.12 ||
+        gainReport.clippedRatio > 0.05
+      );
+      if (tinySub32Noise || tooWeakGradient || noiseFloorAlpha || createsDarkGhost || weakGradHighClip || unexplainedPatch || halfStraddleFailed) {
         continue;
       }
     }

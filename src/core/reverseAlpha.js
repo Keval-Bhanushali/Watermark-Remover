@@ -7,12 +7,42 @@ import { ALPHA_NOISE_FLOOR, ALPHA_THRESHOLD, MAX_ALPHA } from './alphaCatalog.js
  * Forward Gemini formula: watermarked = alpha * logo + (1 - alpha) * original
  * Inverse solution:       original    = (watermarked - alpha * logo) / (1 - alpha)
  */
+function validateReverseAlphaInputs(rgba, imgW, imgH, region, alphaMap) {
+  if (!rgba || typeof rgba.length !== 'number') return 'Invalid RGBA pixel buffer.';
+  if (!Number.isInteger(imgW) || !Number.isInteger(imgH) || imgW <= 0 || imgH <= 0) {
+    return `Invalid image dimensions: ${imgW}x${imgH}`;
+  }
+  if (rgba.length < imgW * imgH * 4) {
+    return `RGBA buffer too small (${rgba.length}) for ${imgW}x${imgH}x4.`;
+  }
+  if (!region || !Number.isFinite(region.x) || !Number.isFinite(region.y) ||
+      !Number.isFinite(region.width) || !Number.isFinite(region.height) ||
+      region.width <= 0 || region.height <= 0) {
+    return 'Invalid region dimensions.';
+  }
+  const w = Math.floor(region.width);
+  const h = Math.floor(region.height);
+  if (!alphaMap || typeof alphaMap.length !== 'number' || alphaMap.length < w * h) {
+    return `Alpha map length (${alphaMap?.length ?? 0}) smaller than region ${w}x${h}.`;
+  }
+  return null;
+}
+
 export function applyReverseAlpha(rgba, imgW, imgH, region, alphaMap, options = {}) {
-  const { x, y, width, height } = region;
-  const alphaGain = Number.isFinite(options.alphaGain) && options.alphaGain > 0 ? options.alphaGain : 1.0;
-  const logoR = options.logoRgb ? options.logoRgb[0] : (options.logoValue ?? 255);
-  const logoG = options.logoRgb ? options.logoRgb[1] : (options.logoValue ?? 255);
-  const logoB = options.logoRgb ? options.logoRgb[2] : (options.logoValue ?? 255);
+  const err = validateReverseAlphaInputs(rgba, imgW, imgH, region, alphaMap);
+  if (err) {
+    return { modifiedPixels: 0, activeMask: new Uint8Array(0), valid: false, reason: err };
+  }
+
+  const x = Math.round(region.x);
+  const y = Math.round(region.y);
+  const width = Math.floor(region.width);
+  const height = Math.floor(region.height);
+  const alphaGain = Number.isFinite(options.alphaGain) && options.alphaGain > 0 ? Math.min(options.alphaGain, 3.0) : 1.0;
+  const fallbackLogo = Number.isFinite(options.logoValue) ? options.logoValue : 255;
+  const logoR = options.logoRgb && Number.isFinite(options.logoRgb[0]) ? options.logoRgb[0] : fallbackLogo;
+  const logoG = options.logoRgb && Number.isFinite(options.logoRgb[1]) ? options.logoRgb[1] : fallbackLogo;
+  const logoB = options.logoRgb && Number.isFinite(options.logoRgb[2]) ? options.logoRgb[2] : fallbackLogo;
   const logoPerPixel = options.logoMap || null; // optional Float32Array(width*height*3)
 
   let modifiedPixels = 0;
@@ -28,27 +58,35 @@ export function applyReverseAlpha(rgba, imgW, imgH, region, alphaMap, options = 
 
       const aIdx = row * width + col;
       const rawAlpha = alphaMap[aIdx];
+      if (!Number.isFinite(rawAlpha)) continue;
       const alphaMag = Math.abs(rawAlpha);
       const signalAlpha = Math.max(0, alphaMag - ALPHA_NOISE_FLOOR) * alphaGain;
       if (signalAlpha < ALPHA_THRESHOLD) continue;
 
+      const imgIdx = (iy * imgW + ix) * 4;
+      // Preserve fully transparent pixels without introducing RGB noise
+      if (rgba[imgIdx + 3] === 0) continue;
+
       const alpha = Math.min(alphaMag * alphaGain, MAX_ALPHA);
       const oneMinusAlpha = 1.0 - alpha;
-      const imgIdx = (iy * imgW + ix) * 4;
+      if (oneMinusAlpha <= 1e-4) continue;
 
       let lR = rawAlpha < 0 ? 0 : logoR;
       let lG = rawAlpha < 0 ? 0 : logoG;
       let lB = rawAlpha < 0 ? 0 : logoB;
-      if (logoPerPixel) {
-        const lIdx = aIdx * 3;
-        lR = logoPerPixel[lIdx];
-        lG = logoPerPixel[lIdx + 1];
-        lB = logoPerPixel[lIdx + 2];
+      if (logoPerPixel && logoPerPixel.length >= (aIdx + 1) * 3) {
+        const mr = logoPerPixel[aIdx * 3];
+        const mg = logoPerPixel[aIdx * 3 + 1];
+        const mb = logoPerPixel[aIdx * 3 + 2];
+        if (Number.isFinite(mr) && Number.isFinite(mg) && Number.isFinite(mb)) {
+          lR = mr; lG = mg; lB = mb;
+        }
       }
 
       const r = (rgba[imgIdx] - alpha * lR) / oneMinusAlpha;
       const g = (rgba[imgIdx + 1] - alpha * lG) / oneMinusAlpha;
       const b = (rgba[imgIdx + 2] - alpha * lB) / oneMinusAlpha;
+      if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) continue;
 
       rgba[imgIdx] = clampByte(r);
       rgba[imgIdx + 1] = clampByte(g);
@@ -59,11 +97,11 @@ export function applyReverseAlpha(rgba, imgW, imgH, region, alphaMap, options = 
   }
 
   // Optional gentle JPEG-artifact de-ringing strictly on boundary pixels (alpha > 0.08)
-  if (options.deRing) {
-    applyMaskEdgeDeRing(rgba, imgW, imgH, region, alphaMap, alphaGain, activeMask);
+  if (options.deRing && modifiedPixels > 0) {
+    applyMaskEdgeDeRing(rgba, imgW, imgH, { x, y, width, height }, alphaMap, alphaGain, activeMask);
   }
 
-  return { modifiedPixels, activeMask };
+  return { modifiedPixels, activeMask, valid: true };
 }
 
 /**

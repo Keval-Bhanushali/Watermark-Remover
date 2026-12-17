@@ -4,13 +4,26 @@
  */
 
 export function inpaintMaskedRegion(rgba, width, height, mask, bounds = null, options = {}) {
-  const x0 = Math.max(0, bounds ? bounds.x : 0);
-  const y0 = Math.max(0, bounds ? bounds.y : 0);
-  const x1 = Math.min(width, bounds ? bounds.x + bounds.width : width);
-  const y1 = Math.min(height, bounds ? bounds.y + bounds.height : height);
+  if (!rgba || typeof rgba.length !== 'number' || !Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
+    return { modifiedPixels: 0, status: 'invalid_input', reason: 'Invalid pixel buffer or image dimensions.' };
+  }
+  if (rgba.length < width * height * 4) {
+    return { modifiedPixels: 0, status: 'invalid_input', reason: `RGBA buffer too small (${rgba.length}) for ${width}x${height}x4.` };
+  }
+  if (!mask || typeof mask.length !== 'number' || mask.length < width * height) {
+    return { modifiedPixels: 0, status: 'invalid_input', reason: 'Mask buffer missing or smaller than image dimensions.' };
+  }
+  if (bounds && (!Number.isFinite(bounds.x) || !Number.isFinite(bounds.y) || !Number.isFinite(bounds.width) || !Number.isFinite(bounds.height))) {
+    return { modifiedPixels: 0, status: 'invalid_bounds', reason: 'Bounds contain non-finite coordinates.' };
+  }
+
+  const x0 = Math.max(0, Math.floor(bounds ? bounds.x : 0));
+  const y0 = Math.max(0, Math.floor(bounds ? bounds.y : 0));
+  const x1 = Math.min(width, Math.ceil(bounds ? bounds.x + bounds.width : width));
+  const y1 = Math.min(height, Math.ceil(bounds ? bounds.y + bounds.height : height));
   const rw = x1 - x0;
   const rh = y1 - y0;
-  if (rw <= 0 || rh <= 0) return { modifiedPixels: 0 };
+  if (rw <= 0 || rh <= 0) return { modifiedPixels: 0, status: 'invalid_bounds', reason: 'Region bounds do not intersect image.' };
 
   // Pad by 3px border around ROI for clean boundary lookups and gradient orientation
   const px0 = Math.max(0, x0 - 3);
@@ -43,7 +56,10 @@ export function inpaintMaskedRegion(rgba, width, height, mask, bounds = null, op
     }
   }
 
-  if (unknownCount === 0) return { modifiedPixels: 0 };
+  if (unknownCount === 0) return { modifiedPixels: 0, status: 'empty_mask', reason: 'No masked pixels to restore.' };
+  if (unknownCount === pw * ph) {
+    return { modifiedPixels: 0, status: 'failed', reason: 'Mask covers entire region with no known boundary pixels.' };
+  }
 
   // Seed initial values via onion-peel directional gradient-guided propagation from boundary
   const filledOrder = [];
@@ -112,27 +128,31 @@ export function inpaintMaskedRegion(rgba, width, height, mask, bounds = null, op
     remaining -= layer.length;
   }
 
-  // Fast Gauss-Seidel harmonic SOR smoothing strictly on the unknown pixels
-  const iterations = options.iterations ?? 44;
+  // Fast Gauss-Seidel harmonic SOR smoothing strictly on the unknown pixels (border-safe)
+  const iterations = Math.max(1, Math.min(200, Number.isFinite(options.iterations) ? Math.floor(options.iterations) : 44));
   const omega = 1.45;
   for (let iter = 0; iter < iterations; iter++) {
     for (let i = 0; i < filledOrder.length; i++) {
       const idx = filledOrder[i];
       const x = idx % pw;
       const y = (idx - x) / pw;
-      if (x <= 0 || x >= pw - 1 || y <= 0 || y >= ph - 1) continue;
 
-      const avgR = (bufR[idx - 1] + bufR[idx + 1] + bufR[idx - pw] + bufR[idx + pw]) * 0.25;
-      const avgG = (bufG[idx - 1] + bufG[idx + 1] + bufG[idx - pw] + bufG[idx + pw]) * 0.25;
-      const avgB = (bufB[idx - 1] + bufB[idx + 1] + bufB[idx - pw] + bufB[idx + pw]) * 0.25;
+      let sumR = 0, sumG = 0, sumB = 0, nCnt = 0;
+      if (x > 0) { sumR += bufR[idx - 1]; sumG += bufG[idx - 1]; sumB += bufB[idx - 1]; nCnt++; }
+      if (x < pw - 1) { sumR += bufR[idx + 1]; sumG += bufG[idx + 1]; sumB += bufB[idx + 1]; nCnt++; }
+      if (y > 0) { sumR += bufR[idx - pw]; sumG += bufG[idx - pw]; sumB += bufB[idx - pw]; nCnt++; }
+      if (y < ph - 1) { sumR += bufR[idx + pw]; sumG += bufG[idx + pw]; sumB += bufB[idx + pw]; nCnt++; }
+      if (nCnt === 0) continue;
 
-      bufR[idx] += omega * (avgR - bufR[idx]);
-      bufG[idx] += omega * (avgG - bufG[idx]);
-      bufB[idx] += omega * (avgB - bufB[idx]);
+      const inv = 1 / nCnt;
+      bufR[idx] += omega * (sumR * inv - bufR[idx]);
+      bufG[idx] += omega * (sumG * inv - bufG[idx]);
+      bufB[idx] += omega * (sumB * inv - bufB[idx]);
     }
   }
 
-  // Write back strictly inside masked pixels
+  // Write back strictly inside masked pixels (preserving alpha channel)
+  let modifiedPixels = 0;
   for (let i = 0; i < filledOrder.length; i++) {
     const idx = filledOrder[i];
     const x = idx % pw;
@@ -146,9 +166,14 @@ export function inpaintMaskedRegion(rgba, width, height, mask, bounds = null, op
     rgba[rgbaIdx] = clampByte(bufR[idx]);
     rgba[rgbaIdx + 1] = clampByte(bufG[idx]);
     rgba[rgbaIdx + 2] = clampByte(bufB[idx]);
+    modifiedPixels++;
   }
 
-  return { modifiedPixels: filledOrder.length };
+  if (filledOrder.length === 0 || modifiedPixels === 0) {
+    return { modifiedPixels: 0, status: 'failed', reason: 'Reconstruction failed: no reachable known boundary pixels.' };
+  }
+
+  return { modifiedPixels, status: 'ok', totalMasked: unknownCount };
 }
 
 /**

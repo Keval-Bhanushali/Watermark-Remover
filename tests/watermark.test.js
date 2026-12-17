@@ -12,7 +12,7 @@ import {
   computePreservationReport
 } from '../src/core/reverseAlpha.js';
 import { inpaintMaskedRegion, buildRectMask } from '../src/core/inpaint.js';
-import { processImageFile } from '../src/processors/imageProcessor.js';
+import { processImageFile, IMAGE_STATUS } from '../src/processors/imageProcessor.js';
 import { probeVideo, processVideoFile } from '../src/processors/videoProcessor.js';
 import { startServer } from '../src/server.js';
 
@@ -1131,5 +1131,81 @@ test('Faint watermark on tan parchment and brown wood removes cleanly without ov
     }
     assert.ok(maxErr <= 16, `${label} should restore within <=16 levels (no dark star cutout), got maxErr=${maxErr}`);
     assert.ok(minLum >= 30, `${label} should not clip into a black hole, got minLum=${minLum.toFixed(1)}`);
+  }
+});
+
+test('reverseAlpha and inpaint handle invalid inputs, NaN values, empty/full masks, and border-touching regions safely', () => {
+  const rgba = new Uint8ClampedArray(16 * 16 * 4).fill(128);
+  // Transparent pixel at (2, 2) must stay untouched
+  rgba[(2 * 16 + 2) * 4 + 3] = 0;
+
+  // Invalid dimensions / short buffer
+  const badBuf = applyReverseAlpha(new Uint8ClampedArray(10), 16, 16, { x: 0, y: 0, width: 4, height: 4 }, new Float32Array(16));
+  assert.equal(badBuf.valid, false);
+  assert.equal(badBuf.modifiedPixels, 0);
+
+  // NaN in alphaMap must not produce NaN or corrupt pixels
+  const nanMap = new Float32Array(16).fill(0.4);
+  nanMap[0] = Number.NaN;
+  const nanRes = applyReverseAlpha(rgba, 16, 16, { x: 2, y: 2, width: 4, height: 4 }, nanMap, { logoValue: 255 });
+  assert.equal(nanRes.valid, true);
+  assert.equal(rgba[(2 * 16 + 2) * 4 + 3], 0, 'Transparent pixel alpha must remain 0');
+  for (let i = 0; i < rgba.length; i++) {
+    assert.ok(Number.isFinite(rgba[i]), 'Output buffer must contain no NaN values');
+  }
+
+  // Empty mask
+  const emptyRes = inpaintMaskedRegion(rgba, 16, 16, new Uint8Array(16 * 16), { x: 0, y: 0, width: 8, height: 8 });
+  assert.equal(emptyRes.status, 'empty_mask');
+  assert.equal(emptyRes.modifiedPixels, 0);
+
+  // Full mask (no known boundary pixels)
+  const fullMask = new Uint8Array(16 * 16).fill(1);
+  const fullRes = inpaintMaskedRegion(rgba, 16, 16, fullMask, { x: 0, y: 0, width: 16, height: 16 });
+  assert.equal(fullRes.status, 'failed');
+  assert.equal(fullRes.modifiedPixels, 0);
+
+  // Invalid bounds
+  const invRes = inpaintMaskedRegion(rgba, 16, 16, fullMask, { x: 20, y: 20, width: 4, height: 4 });
+  assert.equal(invRes.status, 'invalid_bounds');
+
+  // Border-touching mask restores cleanly
+  const borderBuf = new Uint8ClampedArray(16 * 16 * 4);
+  for (let i = 0; i < borderBuf.length; i += 4) {
+    borderBuf[i] = 100; borderBuf[i + 1] = 150; borderBuf[i + 2] = 200; borderBuf[i + 3] = 255;
+  }
+  const borderMask = buildRectMask(16, 16, { x: 0, y: 0, width: 3, height: 3 });
+  borderBuf[0] = 255; borderBuf[1] = 255; borderBuf[2] = 255;
+  const borderRes = inpaintMaskedRegion(borderBuf, 16, 16, borderMask, { x: 0, y: 0, width: 3, height: 3 });
+  assert.equal(borderRes.status, 'ok');
+  assert.equal(borderRes.modifiedPixels, 9);
+  assert.ok(Math.abs(borderBuf[0] - 100) <= 5, 'Border corner pixel should be restored smoothly from neighbors');
+});
+
+test('processImageFile preserves transparent PNG alpha, runs QA checks, and reports skipped status on clean images', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gc-qa-'));
+  try {
+    const W = 256;
+    const H = 256;
+    const rgba = new Uint8ClampedArray(W * H * 4);
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const i = (y * W + x) * 4;
+        rgba[i] = 60; rgba[i + 1] = 110; rgba[i + 2] = 170;
+        rgba[i + 3] = (x < 64 && y < 64) ? 0 : 255;
+      }
+    }
+    const inPng = path.join(tmpDir, 'clean_alpha.png');
+    const outPng = path.join(tmpDir, 'clean_alpha_out.png');
+    await sharp(Buffer.from(rgba.buffer), { raw: { width: W, height: H, channels: 4 } }).png().toFile(inPng);
+
+    const res = await processImageFile(inPng, outPng, { mode: 'auto', autoEnhance: false, upscale: 1 });
+    assert.equal(res.status, IMAGE_STATUS.SKIPPED);
+    assert.equal(res.qa.passed, true);
+    assert.equal(res.qa.dimensionsMatch, true);
+    assert.equal(res.qa.channelIntegrity, true);
+    assert.equal(res.qa.outsideBitExact, true);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
