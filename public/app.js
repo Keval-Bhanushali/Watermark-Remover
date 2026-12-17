@@ -621,7 +621,7 @@ function collectOptions(item, isBatch = false) {
     width: isBatch ? undefined : width,
     height: isBatch ? undefined : height,
     logoSize: isBatch ? undefined : width,
-    alphaGain: isBatch ? undefined : Number(els.gainSlider.value),
+    alphaGain: (isBatch || resolvedMode === 'auto') ? undefined : Number(els.gainSlider.value),
     deRing: els.deRingCheck.checked ? true : undefined,
     force: els.forceCheck.checked,
     autoEnhance: els.autoEnhanceCheck.checked,

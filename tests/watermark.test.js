@@ -5,8 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import sharp from 'sharp';
-import { detectGeminiWatermark, getGeminiAlphaMap } from '../src/core/alphaCatalog.js';
+import { detectGeminiWatermark, detectAllGeminiWatermarks, getGeminiAlphaMap } from '../src/core/alphaCatalog.js';
 import {
+  applyReverseAlpha,
   applySyntheticWatermark,
   computePreservationReport
 } from '../src/core/reverseAlpha.js';
@@ -1024,5 +1025,111 @@ test('Full-width dark banner plus bottom black text grazing 80px sparkle tip det
     assert.ok(hasUpper && hasLower, `Must locate both banner and corner sparkles: ${JSON.stringify(res.detectionInfo.regions)}`);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Shiny dark grapes, textured green grass, and wood grain produce 0 false detections and 0 black star holes', async () => {
+  const W = 1817;
+  const H = 2272;
+  const makeBuf = (fn) => {
+    const buf = new Uint8ClampedArray(W * H * 4);
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const i = (y * W + x) * 4;
+        const [r, g, b] = fn(x, y);
+        buf[i] = r; buf[i + 1] = g; buf[i + 2] = b; buf[i + 3] = 255;
+      }
+    }
+    return buf;
+  };
+
+  const grapes = makeBuf((x, y) => {
+    if (x < 1100 || y < 1500) return [95, 18, 22];
+    const cx = Math.floor((x - 1200) / 72) * 72 + 1236;
+    const cy = Math.floor((y - 1600) / 72) * 72 + 1636;
+    const d = Math.hypot(x - cx, y - cy);
+    if (d > 38) return [28, 6, 12];
+    const spec = Math.exp(-((x - cx + 10) ** 2 + (y - cy + 10) ** 2) / 55) * 165;
+    const rim = Math.exp(-((d - 30) ** 2) / 18) * 35;
+    const shade = Math.max(0, 1 - d / 40);
+    return [
+      Math.min(255, Math.round(70 * shade + spec + rim + 15)),
+      Math.min(255, Math.round(22 * shade + spec * 0.85 + rim * 0.6 + 8)),
+      Math.min(255, Math.round(62 * shade + spec + rim + 15))
+    ];
+  });
+
+  const grass = makeBuf((x, y) => {
+    if (x < 1200 || y < 1600) return [45, 80, 20];
+    const distRope = Math.abs((y - 2150) + 0.35 * (x - 1500));
+    if (distRope < 5) return [185, 180, 165];
+    const stripe = Math.floor((x + y * 0.3) / 90) % 2 === 0 ? 12 : 0;
+    const noise = ((x * 37 + y * 17) % 15) - 7;
+    return [42 + stripe + noise, 78 + stripe + noise, 18 + Math.floor(noise / 2)];
+  });
+
+  const wood = makeBuf((x, y) => {
+    const grain = ((x * 13 + Math.sin(y * 0.2) * 10) % 14) - 7;
+    if (y < 2080) return [145 + grain, 98 + Math.floor(grain * 0.7), 62 + Math.floor(grain * 0.5)];
+    if (y < 2145) return [118 + grain, 74 + Math.floor(grain * 0.7), 44 + Math.floor(grain * 0.5)];
+    return [95 + grain, 58 + Math.floor(grain * 0.7), 33 + Math.floor(grain * 0.5)];
+  });
+
+  for (const [label, buf] of [['grapes', grapes], ['grass', grass], ['wood', wood]]) {
+    const res = await detectAllGeminiWatermarks(buf, W, H, { maxWatermarks: 6 });
+    assert.equal(res.count, 0, `${label} must not trigger false detections, got ${res.count}`);
+  }
+});
+
+test('Faint watermark on tan parchment and brown wood removes cleanly without over-subtracted dark/brown star', async () => {
+  const W = 1817;
+  const H = 2272;
+  const makeBuf = (fn) => {
+    const buf = new Uint8ClampedArray(W * H * 4);
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const i = (y * W + x) * 4;
+        const [r, g, b] = fn(x, y);
+        buf[i] = r; buf[i + 1] = g; buf[i + 2] = b; buf[i + 3] = 255;
+      }
+    }
+    return buf;
+  };
+
+  const parchmentBase = makeBuf(() => [212, 194, 162]);
+  const woodBase = makeBuf((x, y) => {
+    const grain = ((x * 13 + Math.sin(y * 0.2) * 10) % 14) - 7;
+    return [95 + grain, 58 + Math.floor(grain * 0.7), 33 + Math.floor(grain * 0.5)];
+  });
+
+  const cfg = { x: W - 64 - 96, y: H - 64 - 96, width: 96, height: 96, logoSize: 96 };
+  const alpha2026 = await getGeminiAlphaMap(96, '96-20260520');
+  const alpha96 = await getGeminiAlphaMap(96, '96');
+
+  for (const [label, base, map, gain] of [
+    ['parchment_0.30', parchmentBase, alpha2026, 0.30],
+    ['wood_0.25', woodBase, alpha96, 0.25]
+  ]) {
+    const work = new Uint8ClampedArray(base);
+    applySyntheticWatermark(work, W, H, cfg, map, { alphaGain: gain, logoValue: 255 });
+    const res = await detectAllGeminiWatermarks(work, W, H, { maxWatermarks: 6 });
+    assert.equal(res.count, 1, `${label} should detect the faint watermark`);
+    const det = res.detections[0];
+    assert.equal(det.needsInpaintFallback, false, `${label} should cleanly reverse-alpha without dark ghost`);
+    applyReverseAlpha(work, W, H, det.config, det.alphaMap, { alphaGain: det.config.alphaGain, logoValue: 255 });
+
+    let maxErr = 0;
+    let minLum = 255;
+    for (let y = cfg.y; y < cfg.y + 96; y++) {
+      for (let x = cfg.x; x < cfg.x + 96; x++) {
+        const i = (y * W + x) * 4;
+        const err = Math.max(Math.abs(work[i] - base[i]), Math.abs(work[i + 1] - base[i + 1]), Math.abs(work[i + 2] - base[i + 2]));
+        if (err > maxErr) maxErr = err;
+        const lum = 0.2126 * work[i] + 0.7152 * work[i + 1] + 0.0722 * work[i + 2];
+        if (lum < minLum) minLum = lum;
+      }
+    }
+    assert.ok(maxErr <= 16, `${label} should restore within <=16 levels (no dark star cutout), got maxErr=${maxErr}`);
+    assert.ok(minLum >= 30, `${label} should not clip into a black hole, got minLum=${minLum.toFixed(1)}`);
   }
 });

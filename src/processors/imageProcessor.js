@@ -162,7 +162,7 @@ async function applyWatermarkStage(working, width, height, metaFormat, options =
   // Auto multi-watermark detection & removal
   const multi = await detectAllGeminiWatermarks(working, width, height, {
     searchShift: options.searchShift !== false,
-    autoGain: !Number.isFinite(alphaGain),
+    autoGain: mode === 'auto' || !Number.isFinite(alphaGain),
     minConfidence: options.minConfidence ?? 0.22
   });
 
@@ -190,7 +190,7 @@ async function applyWatermarkStage(working, width, height, metaFormat, options =
   const removedRegions = [];
   for (const t of targets) {
     if (!t.config || !t.alphaMap) continue;
-    const gain = Number.isFinite(alphaGain) ? alphaGain : (t.config.alphaGain ?? 1.0);
+    const gain = (mode !== 'auto' && Number.isFinite(alphaGain)) ? alphaGain : (t.config.alphaGain ?? 1.0);
     const useSparkleInpaint = mode === 'auto' && t.needsInpaintFallback;
 
     let appliedBox = t.config;

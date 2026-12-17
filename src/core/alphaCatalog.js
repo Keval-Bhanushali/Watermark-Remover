@@ -467,7 +467,7 @@ function patchOrientedEdge(lum, size, tplEdges) {
 }
 
 export function analyzeAlphaGainAndResidual(rgba, imgW, imgH, x, y, size, alphaMap, logoValue = 255) {
-  const gains = [0.45, 0.55, 0.65, 0.75, 0.85, 0.92, 1.0, 1.08, 1.15, 1.25, 1.4, 1.55, 1.7, 1.85, 1.95];
+  const gains = [0.12, 0.18, 0.24, 0.30, 0.36, 0.42, 0.48, 0.55, 0.65, 0.75, 0.85, 0.92, 1.0, 1.08, 1.15, 1.25, 1.4, 1.55, 1.7, 1.85, 1.95];
   const n = size * size;
   const gradAlpha = sobelMag(alphaMap, size, size);
   const tplEdges = precomputeTemplateEdges(alphaMap, size);
@@ -504,6 +504,7 @@ export function analyzeAlphaGainAndResidual(rgba, imgW, imgH, x, y, size, alphaM
   let bestResidualSpatial = 0;
   let bestResidualGrad = 0;
   let bestRawResOe = 0;
+  let bestSmoothDiff = 0;
   let bestClippedRatio = 0;
 
   for (const gain of gains) {
@@ -569,7 +570,7 @@ export function analyzeAlphaGainAndResidual(rgba, imgW, imgH, x, y, size, alphaM
     const negGhostPenalty = (rawResOe < negEdgeThresh ? Math.abs(rawResOe) * 0.8 : 0) + (smoothDiff < -0.025 ? Math.abs(smoothDiff) * 1.4 : 0);
     const edgeW = soft2026Under ? 0.35 : 0.65;
     const diffW = soft2026Under ? 2.0 : 1.5;
-    const penalty = edgeW * Math.abs(rawResOe) + diffW * Math.abs(smoothDiff) + negGhostPenalty + clippedRatio * 2.5 + Math.abs(gain - 1.0) * 0.015;
+    const penalty = edgeW * Math.abs(rawResOe) + diffW * Math.abs(smoothDiff) + negGhostPenalty + clippedRatio * 2.5 + Math.abs(gain - 1.0) * 0.008;
     if (penalty < bestPenalty) {
       bestPenalty = penalty;
       bestGain = gain;
@@ -577,6 +578,7 @@ export function analyzeAlphaGainAndResidual(rgba, imgW, imgH, x, y, size, alphaM
       bestResidualGrad = Math.abs(ncc(gradRecon, gradAlpha));
       bestResidualSpatial = Math.abs(ncc(recon, alphaMap));
       bestRawResOe = rawResOe;
+      bestSmoothDiff = smoothDiff;
       bestClippedRatio = clippedRatio;
     }
   }
@@ -587,8 +589,9 @@ export function analyzeAlphaGainAndResidual(rgba, imgW, imgH, x, y, size, alphaM
   // or reverse-alpha leaves a visible positive/negative concave star ghost.
   const needsInpaintFallback =
     peakAlpha > 0.70 ||
-    bestClippedRatio > 0.15 ||
+    bestClippedRatio > 0.14 ||
     bestRawResOe < -0.22 ||
+    bestSmoothDiff < -0.045 ||
     Math.abs(bestRawResOe) > 0.28 ||
     (size !== 48 && size !== 96 && bestResidualGrad > 0.42 && Math.abs(bestRawResOe) > 0.14) ||
     (beforeOriented > 0.35 && suppression < 0.12);
@@ -597,9 +600,11 @@ export function analyzeAlphaGainAndResidual(rgba, imgW, imgH, x, y, size, alphaM
     alphaGain: bestGain,
     peakAlpha: Number(peakAlpha.toFixed(4)),
     beforeSpatial: Number(beforeSpatial.toFixed(4)),
+    beforeOriented: Number(beforeOriented.toFixed(4)),
     residualSpatial: Number(bestResidualSpatial.toFixed(4)),
     residualGradient: Number(bestResidualGrad.toFixed(4)),
     residualOriented: Number(bestRawResOe.toFixed(4)),
+    smoothDiff: Number(bestSmoothDiff.toFixed(4)),
     penalty: Number(bestPenalty.toFixed(4)),
     clippedRatio: Number(bestClippedRatio.toFixed(4)),
     needsInpaintFallback
@@ -1180,7 +1185,7 @@ export async function detectAllGeminiWatermarks(rgba, width, height, options = {
       const occludedNeedsStrongEdge = bestPol !== 'occluded' || (bestQuadsOk && bestMinQuad >= 0.24 && bestGr >= 0.16);
       const passesStandard = occludedNeedsStrongEdge && bestComb >= minAccept && bestSp >= 0.30 && bestGr >= 0.28 && bestOe >= 0.28;
       // Oriented edge detection with clean black-ink-filtered 4-arm & 4-quadrant checks handles card borders & dense surrounding text
-      const passesOriented = occludedNeedsStrongEdge && bestQuadsOk && bestOe >= 0.38 && bestSp >= -0.45 && bestComb >= minAccept;
+      const passesOriented = occludedNeedsStrongEdge && bestQuadsOk && bestOe >= 0.38 && bestSp >= -0.45 && bestGr >= 0.05 && bestComb >= minAccept;
       const passesUltraBrightFaint = bestPol !== 'occluded' && bestComb >= minAccept && (
         (bestSp >= 0.42 && bestOe >= 0.23 && bestMinQuad >= 0.14 && bestGr >= 0.08) ||
         (bestQuadsOk && bestMinQuad >= 0.22 && bestSp >= 0.34 && bestOe >= 0.29)
@@ -1258,7 +1263,7 @@ export async function detectAllGeminiWatermarks(rgba, width, height, options = {
             const gr = nccWindow(zoneGrad, zoneGradSat, rx, ry, s, sGradSparse, sGradStats.std);
             const oe = orientedEdgeScore(zoneWx, zoneWy, zoneW, rx, ry, sEdges, 1, fineQuadBuf);
             const cScore = Math.max(0.55 * Math.max(0, sp) + 0.45 * Math.max(0, gr), oe >= 0.36 ? oe * 0.96 : 0);
-            if (cScore > bestConf + 0.002 && hasFourQuadrantEdgeSupport(fineQuadBuf) && hasWhiteSparklePolarity(zoneGray, zoneW, rx, ry, s, sMap, true)) {
+            if (cScore > bestConf + 0.002 && gr >= 0.05 && hasFourQuadrantEdgeSupport(fineQuadBuf) && hasWhiteSparklePolarity(zoneGray, zoneW, rx, ry, s, sMap, true)) {
               bestConf = Number(cScore.toFixed(4));
               bestSp = Number(sp.toFixed(4));
               bestGr = Number(gr.toFixed(4));
@@ -1312,6 +1317,20 @@ export async function detectAllGeminiWatermarks(rgba, width, height, options = {
           bestVariant = '96-20260520';
           gainReport = bestAlt.report;
         }
+      }
+    }
+
+    // Post-gain false-positive guard: reject textured/specular highlights where reverse-alpha
+    // creates an inverted dark star or clips dark pixels without flattening a real sparkle.
+    if (!k.isPrimaryCatalog) {
+      const tinySub32Noise = curSize < 32 && Math.min(width, height) >= 700 && bestConf < 0.58;
+      const tooWeakGradient = bestGr < 0.06;
+      const noiseFloorAlpha = gainReport.peakAlpha < 0.075 && bestGr < 0.18;
+      const createsDarkGhost = gainReport.residualOriented < -0.30 && bestConf < 0.82;
+      const weakGradHighClip = bestGr < 0.12 && (gainReport.clippedRatio > 0.12 || gainReport.residualOriented < -0.18);
+      const unexplainedPatch = (gainReport.penalty ?? 0) > 0.85 && bestConf < 0.75;
+      if (tinySub32Noise || tooWeakGradient || noiseFloorAlpha || createsDarkGhost || weakGradHighClip || unexplainedPatch) {
+        continue;
       }
     }
 
