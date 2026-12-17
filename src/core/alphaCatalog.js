@@ -756,7 +756,7 @@ function hasWhiteSparklePolarity(gray, imgW, rx, ry, size, alphaMap, enforceArms
     const isTop = dr < -armInset;
     const isBot = dr > armInset;
     const isOuterTipRow = Math.abs(dr) > tipStart;
-    let rArm = 0, rArmN = 0, rOutAll = 0, rOutAllN = 0, rOutClean = 0, rOutCleanN = 0, rOutMax = 0;
+    let rArm = 0, rArmN = 0, rArmCln = 0, rArmClnN = 0, rArmHi = 0, rArmHiN = 0, rOutAll = 0, rOutAllN = 0, rOutClean = 0, rOutCleanN = 0, rOutMax = 0;
     let rSideAAll = 0, rSideNAAll = 0, rSideACln = 0, rSideNACln = 0, rSideAMax = 0;
     let rSideBAll = 0, rSideNBAll = 0, rSideBCln = 0, rSideNBCln = 0, rSideBMax = 0;
 
@@ -790,6 +790,8 @@ function hasWhiteSparklePolarity(gray, imgW, rx, ry, size, alphaMap, enforceArms
         if (a >= 0.14 && Math.abs(dc) <= Math.abs(dr)) {
           rArm += v;
           rArmN++;
+          if (v >= 0.25) { rArmCln += v; rArmClnN++; }
+          if (v >= 0.50) { rArmHi += v; rArmHiN++; }
         } else if (a <= 0.015) {
           rOutAll += v; rOutAllN++;
           if (v > rOutMax) rOutMax = v;
@@ -811,7 +813,9 @@ function hasWhiteSparklePolarity(gray, imgW, rx, ry, size, alphaMap, enforceArms
       // On rows bright on both sides (max >= 0.50 left & right), exclude black text dots (< 0.25) so blank text gaps never fake contrast
       const bothSidesBright = rSideAMax >= 0.50 && rSideBMax >= 0.50;
       const om = (bothSidesBright && rOutCleanN > 0) ? (rOutClean / rOutCleanN) : (rOutAll / rOutAllN);
-      const am = rArm / rArmN;
+      const am = (bothSidesBright && om >= 0.60 && rArmHiN > 0)
+        ? (rArmHi / rArmHiN)
+        : ((bothSidesBright && rArmClnN > 0) ? (rArmCln / rArmClnN) : (rArm / rArmN));
       const d = am - om;
       const h = Math.max(0.08, 1.0 - om);
       const rowSA = (rSideAMax >= 0.50 && rSideNACln > 0) ? rSideACln : rSideAAll;
@@ -836,7 +840,7 @@ function hasWhiteSparklePolarity(gray, imgW, rx, ry, size, alphaMap, enforceArms
     const isRight = dc > armInset;
     if (!isLeft && !isRight) continue;
     const isOuterTipCol = Math.abs(dc) > tipStart;
-    let cArm = 0, cArmN = 0, cOutAll = 0, cOutAllN = 0, cOutClean = 0, cOutCleanN = 0, cOutMax = 0;
+    let cArm = 0, cArmN = 0, cArmCln = 0, cArmClnN = 0, cArmHi = 0, cArmHiN = 0, cOutAll = 0, cOutAllN = 0, cOutClean = 0, cOutCleanN = 0, cOutMax = 0;
     let cSideAAll = 0, cSideNAAll = 0, cSideACln = 0, cSideNACln = 0, cSideAMax = 0;
     let cSideBAll = 0, cSideNBAll = 0, cSideBCln = 0, cSideNBCln = 0, cSideBMax = 0;
 
@@ -847,6 +851,8 @@ function hasWhiteSparklePolarity(gray, imgW, rx, ry, size, alphaMap, enforceArms
       if (a >= 0.14 && Math.abs(dr) < Math.abs(dc)) {
         cArm += v;
         cArmN++;
+        if (v >= 0.25) { cArmCln += v; cArmClnN++; }
+        if (v >= 0.50) { cArmHi += v; cArmHiN++; }
       } else if (a <= 0.015) {
         cOutAll += v; cOutAllN++;
         if (v > cOutMax) cOutMax = v;
@@ -866,7 +872,9 @@ function hasWhiteSparklePolarity(gray, imgW, rx, ry, size, alphaMap, enforceArms
     if (cArmN > 0 && cOutAllN > 0) {
       const bothSidesBright = cSideAMax >= 0.50 && cSideBMax >= 0.50;
       const om = (bothSidesBright && cOutCleanN > 0) ? (cOutClean / cOutCleanN) : (cOutAll / cOutAllN);
-      const am = cArm / cArmN;
+      const am = (bothSidesBright && om >= 0.60 && cArmHiN > 0)
+        ? (cArmHi / cArmHiN)
+        : ((bothSidesBright && cArmClnN > 0) ? (cArmCln / cArmClnN) : (cArm / cArmN));
       const d = am - om;
       const h = Math.max(0.08, 1.0 - om);
       const colSA = (cSideAMax >= 0.50 && cSideNACln > 0) ? cSideACln : cSideAAll;
@@ -963,6 +971,8 @@ function hasWhiteSparklePolarityRgba(rgba, imgW, rx, ry, size, alphaMap) {
   return hasWhiteSparklePolarity(patch, size, 0, 0, size, alphaMap);
 }
 
+const detectCache = new Map();
+
 /**
  * Multi-watermark detector: finds ALL non-overlapping Gemini sparkles in the image/corner
  * across multiple scales (18..96px), plus standard Gemini catalog positions.
@@ -985,12 +995,23 @@ export async function detectAllGeminiWatermarks(rgba, width, height, options = {
   const zy0 = height - zoneH;
 
   const zoneGray = new Float32Array(zoneW * zoneH);
+  let h1 = 2166136261 >>> 0;
+  let h2 = 0x9e3779b9 >>> 0;
   for (let row = 0; row < zoneH; row++) {
     for (let col = 0; col < zoneW; col++) {
       const idx = ((zy0 + row) * width + (zx0 + col)) * 4;
-      zoneGray[row * zoneW + col] =
-        (0.2126 * rgba[idx] + 0.7152 * rgba[idx + 1] + 0.0722 * rgba[idx + 2]) / 255.0;
+      const r = rgba[idx], g = rgba[idx + 1], b = rgba[idx + 2];
+      h1 = Math.imul(h1 ^ ((r << 16) | (g << 8) | b), 16777619) >>> 0;
+      h2 = Math.imul(h2 + r + (g << 5) + (b << 11), 2246822519) >>> 0;
+      zoneGray[row * zoneW + col] = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0;
     }
+  }
+  const cacheKey = `${width}x${height}:${h1.toString(36)}:${h2.toString(36)}:${maxWatermarks}:${minPrimaryConf}:${minSecondaryConf}:${options.autoGain !== false}:${options.searchShift !== false}:${primary?.config?.x ?? -1}:${primary?.config?.y ?? -1}:${primary?.config?.logoSize ?? 0}`;
+  if (detectCache.has(cacheKey)) {
+    const hit = detectCache.get(cacheKey);
+    detectCache.delete(cacheKey);
+    detectCache.set(cacheKey, hit);
+    return { ...hit, detections: hit.detections.map((d) => ({ ...d, config: { ...d.config } })) };
   }
   const zoneGrad = sobelMag(zoneGray, zoneW, zoneH);
   const zoneGradXY = gradXY(zoneGray, zoneW, zoneH);
@@ -1316,7 +1337,7 @@ export async function detectAllGeminiWatermarks(rgba, width, height, options = {
     });
   }
 
-  return {
+  const result = {
     detected: detections.length > 0,
     count: detections.length,
     primary: detections[0] || primary,
@@ -1324,4 +1345,12 @@ export async function detectAllGeminiWatermarks(rgba, width, height, options = {
     fallbackConfig: primary.config,
     fallbackAlphaMap: primary.alphaMap
   };
+  if (detectCache.size >= 24) {
+    detectCache.delete(detectCache.keys().next().value);
+  }
+  detectCache.set(cacheKey, {
+    ...result,
+    detections: result.detections.map((d) => ({ ...d, config: { ...d.config } }))
+  });
+  return result;
 }

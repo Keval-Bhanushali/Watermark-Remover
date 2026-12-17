@@ -22,16 +22,18 @@ export async function sampleVideoFrames(videoPath, probeInfo, options = {}) {
   };
 
   const frames = [];
-  const timestamps = [];
-  for (let i = 0; i < count; i++) {
-    // Avoid exact 0.0 and exact EOF where fades or black frames often happen
-    const frac = (i + 0.5) / count;
-    const ts = Math.min(Math.max(0.05, frac * duration), Math.max(0.05, duration - 0.1));
-    timestamps.push(ts);
+  const timestamps = Array.isArray(options.timestamps) ? options.timestamps : [];
+  if (timestamps.length === 0) {
+    for (let i = 0; i < count; i++) {
+      // Avoid exact 0.0 and exact EOF where fades or black frames often happen
+      const frac = (i + 0.5) / count;
+      const ts = Math.min(Math.max(0.05, frac * duration), Math.max(0.05, duration - 0.1));
+      timestamps.push(ts);
+    }
   }
 
-  // Extract in small concurrent batches (4 at a time) for speed without spiking CPU
-  const batchSize = 4;
+  // Extract in small concurrent batches (6 at a time) for speed without spiking CPU
+  const batchSize = 6;
   for (let i = 0; i < timestamps.length; i += batchSize) {
     const batch = timestamps.slice(i, i + batchSize);
     const extracted = await Promise.all(
@@ -72,34 +74,7 @@ function extractSingleRoiFrame(videoPath, timestampSec, roi) {
   });
 }
 
-/**
- * Analyze a video's bottom-right corner across sampled frames to determine:
- *  1) Whether a Gemini sparkle watermark is present (and its exact position/size/gain), OR
- *  2) Extract a custom temporal alpha matte for static semi-transparent watermarks (e.g. "Veo" text).
- */
-export async function analyzeVideoWatermark(videoPath, probeInfo, options = {}) {
-  const { width, height } = probeInfo;
-  // Crop generous bottom-right corner covering both 96@192 and Veo text badges
-  const cornerW = Math.min(width, Math.max(240, Math.round(width * 0.28)));
-  const cornerH = Math.min(height, Math.max(180, Math.round(height * 0.24)));
-  const cornerRoi = options.roi || {
-    x: width - cornerW,
-    y: height - cornerH,
-    width: cornerW,
-    height: cornerH
-  };
-
-  const { frames } = await sampleVideoFrames(videoPath, probeInfo, {
-    sampleCount: options.sampleCount || 24,
-    roi: cornerRoi
-  });
-
-  if (frames.length === 0) {
-    throw new Error('Could not decode sample frames from video.');
-  }
-
-  // Compute temporal mean and temporal min/percentile across sampled ROI frames
-  const pxCount = cornerRoi.width * cornerRoi.height;
+function computeTemporalFrameStats(frames, pxCount) {
   const meanRgba = new Uint8ClampedArray(pxCount * 4);
   const stdMap = new Float32Array(pxCount);
   const minLum = new Float32Array(pxCount).fill(255);
@@ -135,15 +110,16 @@ export async function analyzeVideoWatermark(videoPath, probeInfo, options = {}) 
     const variance = Math.max(0, sqSums[i] / n - ml * ml);
     stdMap[i] = Math.sqrt(variance);
   }
+  return { meanRgba, stdMap, minLum, maxLum };
+}
 
-  // 1) Try matching Gemini sparkle template on temporal mean + mid frame
+async function matchPrimarySparkle(frames, meanRgba, cornerRoi, width, height) {
   const midFrame = frames[Math.floor(frames.length / 2)];
   const sparkleCandidates = [];
 
   for (const size of [48, 96, 36, 40, 64, 72]) {
     if (size > cornerRoi.width || size > cornerRoi.height) continue;
     const alphaMap = await getGeminiAlphaMap(size, size <= 52 ? '48' : '96');
-    // Check common margins (24, 32, 48, 64, 96, 192) mapped relative to cornerRoi
     for (const margin of [24, 32, 48, 64, 96, 128, 192]) {
       const gx = width - margin - size;
       const gy = height - margin - size;
@@ -161,10 +137,8 @@ export async function analyzeVideoWatermark(videoPath, probeInfo, options = {}) 
   sparkleCandidates.sort((a, b) => b.combined - a.combined);
   const topSparkle = sparkleCandidates[0];
 
-  // Also run full adaptive search on temporal mean if top candidate is promising or borderline
   let adaptiveSparkle = null;
   if (!topSparkle || topSparkle.combined < 0.5) {
-    // Shift search around expected corner in meanRgba
     const defaultSize = (width > 1024 && height > 1024) ? 96 : 48;
     const defaultMargin = (width > 1024 && height > 1024) ? 64 : 32;
     const alphaMap = await getGeminiAlphaMap(defaultSize, defaultSize <= 52 ? '48' : '96');
@@ -191,9 +165,66 @@ export async function analyzeVideoWatermark(videoPath, probeInfo, options = {}) 
     }
   }
 
-  const chosenSparkle = (adaptiveSparkle && (!topSparkle || adaptiveSparkle.combined > topSparkle.combined))
+  return (adaptiveSparkle && (!topSparkle || adaptiveSparkle.combined > topSparkle.combined))
     ? adaptiveSparkle
     : topSparkle;
+}
+
+/**
+ * Analyze a video's bottom-right corner across sampled frames to determine:
+ *  1) Whether a Gemini sparkle watermark is present (and its exact position/size/gain), OR
+ *  2) Extract a custom temporal alpha matte for static semi-transparent watermarks (e.g. "Veo" text).
+ */
+export async function analyzeVideoWatermark(videoPath, probeInfo, options = {}) {
+  const { width, height } = probeInfo;
+  // Crop generous bottom-right corner covering both 96@192 and Veo text badges
+  const cornerW = Math.min(width, Math.max(240, Math.round(width * 0.28)));
+  const cornerH = Math.min(height, Math.max(180, Math.round(height * 0.24)));
+  const cornerRoi = options.roi || {
+    x: width - cornerW,
+    y: height - cornerH,
+    width: cornerW,
+    height: cornerH
+  };
+
+  const targetCount = Math.min(options.sampleCount || 24, Math.max(6, Math.floor(Math.max(0.5, probeInfo.duration || 1) * 2)));
+  const fastCount = Math.min(targetCount, 6);
+  const { frames: fastFrames } = await sampleVideoFrames(videoPath, probeInfo, {
+    sampleCount: fastCount,
+    roi: cornerRoi
+  });
+
+  if (fastFrames.length === 0) {
+    throw new Error('Could not decode sample frames from video.');
+  }
+
+  // Stage 1: Fast 6-frame check cuts large-video inspection seeks by ~3-4x when a clean Gemini sparkle is obvious
+  const pxCount = cornerRoi.width * cornerRoi.height;
+  let frames = fastFrames;
+  let stats = computeTemporalFrameStats(frames, pxCount);
+  let chosenSparkle = await matchPrimarySparkle(frames, stats.meanRgba, cornerRoi, width, height);
+
+  if ((!chosenSparkle || chosenSparkle.combined < 0.56) && targetCount > fastCount) {
+    // Stage 2: Extract additional evenly spaced frames only for faint sparkles or Veo custom temporal mattes
+    const duration = Math.max(0.5, probeInfo.duration || 1);
+    const extraTs = [];
+    for (let i = 0; i < targetCount; i++) {
+      if (i % Math.max(1, Math.round(targetCount / fastCount)) === 0 && extraTs.length + fastFrames.length >= targetCount) continue;
+      const frac = (i + 0.5) / targetCount;
+      extraTs.push(Math.min(Math.max(0.05, frac * duration), Math.max(0.05, duration - 0.1)));
+    }
+    const { frames: moreFrames } = await sampleVideoFrames(videoPath, probeInfo, {
+      timestamps: extraTs.slice(0, Math.max(0, targetCount - fastFrames.length)),
+      roi: cornerRoi
+    });
+    if (moreFrames.length > 0) {
+      frames = [...fastFrames, ...moreFrames];
+      stats = computeTemporalFrameStats(frames, pxCount);
+      chosenSparkle = await matchPrimarySparkle(frames, stats.meanRgba, cornerRoi, width, height);
+    }
+  }
+
+  const { meanRgba, stdMap, minLum, maxLum } = stats;
 
   if (chosenSparkle && chosenSparkle.combined >= 0.34) {
     // Evaluate opacity & residual on temporal mean (where moving background smooths out) + sampled frames

@@ -85,6 +85,7 @@ export async function enhanceImageRgba(rgba, width, height, options = {}) {
   const work = new Uint8ClampedArray(rgba);
   const pxCount = width * height;
 
+  let hasPartialAlpha = false;
   if (preset) {
     const stats = analyzeToneStats(work, pxCount, 4);
     const span = Math.max(140, stats.highCut - stats.lowCut);
@@ -107,7 +108,9 @@ export async function enhanceImageRgba(rgba, width, height, options = {}) {
     const vib = preset.vibrance;
     for (let i = 0; i < pxCount; i++) {
       const j = i * 4;
-      if (work[j + 3] === 0) continue;
+      const alphaVal = work[j + 3];
+      if (alphaVal < 252) hasPartialAlpha = true;
+      if (alphaVal === 0) continue;
 
       let r = lut[work[j]];
       let g = lut[work[j + 1]];
@@ -142,16 +145,31 @@ export async function enhanceImageRgba(rgba, width, height, options = {}) {
   if (preset) {
     const sigmaScale = scaleFactor === 3 ? 1.45 : scaleFactor === 2 ? 1.25 : 1.0;
     const m2Scale = scaleFactor === 3 ? 1.15 : scaleFactor === 2 ? 1.1 : 1.0;
-    // Text-safe sharpening: crisp edges while bounding y2/y3 so curved small text strokes never ring or blob
-    const { data: rgbBuf } = await pipeline.clone().removeAlpha().sharpen({
+    const sharpPipe = pipeline.clone().removeAlpha().sharpen({
       sigma: preset.sharpenSigma * sigmaScale,
       m1: 0.35,
       m2: preset.sharpenM2 * m2Scale,
       x1: 2.0,
       y2: 8,
       y3: 12
-    }).raw().toBuffer({ resolveWithObject: true });
+    });
 
+    if (!hasPartialAlpha) {
+      // Fast single-pass path for opaque images (JPG/WebP/opaque PNG): avoids duplicating the 2x/3x Lanczos3 pass
+      const { data: rgbBuf } = await sharpPipe.raw().toBuffer({ resolveWithObject: true });
+      const total = targetW * targetH;
+      const out = new Uint8ClampedArray(total * 4);
+      for (let i = 0, s = 0, d = 0; i < total; i++, s += 3, d += 4) {
+        out[d] = rgbBuf[s];
+        out[d + 1] = rgbBuf[s + 1];
+        out[d + 2] = rgbBuf[s + 2];
+        out[d + 3] = 255;
+      }
+      return { rgba: out, width: targetW, height: targetH, applied: true };
+    }
+
+    // Alpha-preserving path when transparent pixels exist (e.g. background removal or transparent PNG)
+    const { data: rgbBuf } = await sharpPipe.clone().raw().toBuffer({ resolveWithObject: true });
     const { data: fullBuf } = await pipeline.raw().toBuffer({ resolveWithObject: true });
     const out = new Uint8ClampedArray(fullBuf);
     for (let i = 0; i < targetW * targetH; i++) {

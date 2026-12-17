@@ -165,26 +165,58 @@ els.clearQueueBtn.addEventListener('click', () => {
 });
 
 async function handleFiles(files) {
-  for (const file of files) {
-    els.detectBadge.textContent = `Uploading ${file.name}...`;
+  if (!files || files.length === 0) return;
+  const total = files.length;
+  const hadActive = Boolean(state.activeId);
+  let completed = 0;
+
+  const processOne = async (file, idx) => {
+    els.detectBadge.textContent = `Uploading & Analyzing (${completed}/${total})...`;
     const res = await fetch(`/api/upload-raw?name=${encodeURIComponent(file.name)}`, {
       method: 'POST',
       body: file
     });
     const uploaded = await res.json();
-    if (uploaded.error) { alert(uploaded.error); continue; }
+    if (uploaded.error) {
+      alert(uploaded.error);
+      completed++;
+      return;
+    }
+    const wantPreview = !hadActive && idx === 0;
     await addAndInspect({
       uploadName: uploaded.uploadName,
       filePath: uploaded.filePath,
       displayName: uploaded.originalName,
-      sizeBytes: uploaded.sizeBytes
-    });
+      sizeBytes: uploaded.sizeBytes,
+      skipPreview: !wantPreview
+    }, { activate: wantPreview });
+    completed++;
+    if (total > 1 && completed < total) {
+      els.detectBadge.textContent = `Analyzed ${completed}/${total}...`;
+    }
+  };
+
+  // Run upload + analysis in parallel (up to 4 workers) and defer background 3x preview rendering until clicked
+  const workerCount = Math.min(4, total);
+  let cursor = 0;
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    while (cursor < total) {
+      const idx = cursor++;
+      await processOne(files[idx], idx);
+    }
+  }));
+
+  if (!state.activeId && state.items.length > 0) {
+    setActiveItem(state.items[0].id);
   }
 }
 
-async function addAndInspect(source) {
-  els.detectBadge.textContent = 'Analyzing...';
-  els.detectBadge.className = 'status-pill';
+async function addAndInspect(source, opts = {}) {
+  const activate = opts.activate !== false;
+  if (activate) {
+    els.detectBadge.textContent = 'Analyzing...';
+    els.detectBadge.className = 'status-pill';
+  }
   const res = await fetch('/api/inspect', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -192,7 +224,7 @@ async function addAndInspect(source) {
   });
   const data = await res.json();
   if (data.error) {
-    els.detectBadge.textContent = 'Error';
+    if (activate) els.detectBadge.textContent = 'Error';
     return alert(data.error);
   }
 
@@ -206,7 +238,11 @@ async function addAndInspect(source) {
     inspectData: data
   };
   state.items.push(item);
-  setActiveItem(item.id);
+  if (activate) {
+    setActiveItem(item.id);
+  } else {
+    renderFileList();
+  }
 }
 
 function renderFileList() {
@@ -310,9 +346,13 @@ function setActiveItem(id) {
   }
 
   updateOutputBadge(item);
-  applyPreviewToStage(d, d.preview);
-  // If controls differ from default /api/inspect (e.g. BG remove checked or upscale != 3), immediately refresh
-  if (!isVideo && (els.removeBgCheck.checked || !els.autoEnhanceCheck.checked || els.enhanceStrengthSelect.value !== 'balanced' || els.upscaleSelect.value !== '3')) {
+  if (d.preview) {
+    applyPreviewToStage(d, d.preview);
+    // If controls differ from default /api/inspect (e.g. BG remove checked or upscale != 3), immediately refresh
+    if (!isVideo && (els.removeBgCheck.checked || !els.autoEnhanceCheck.checked || els.enhanceStrengthSelect.value !== 'balanced' || els.upscaleSelect.value !== '3')) {
+      refreshPreview();
+    }
+  } else {
     refreshPreview();
   }
 }
@@ -635,6 +675,7 @@ async function refreshPreview() {
       throw new Error(data.error || `Preview failed (${res.status})`);
     }
     if (data.preview) {
+      item.inspectData.preview = data.preview;
       applyPreviewToStage(item.inspectData, data.preview);
     } else {
       els.mediaMetaText.textContent = prevMeta;

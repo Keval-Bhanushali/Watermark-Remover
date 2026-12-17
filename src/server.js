@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -118,6 +119,31 @@ async function resolveInputFile(body) {
   throw new Error('Missing filePath or uploadName.');
 }
 
+const MAX_CONCURRENT_JOBS = Math.max(2, Math.min(4, Math.floor((os.cpus()?.length || 4) / 2)));
+let activeJobCount = 0;
+const pendingJobs = [];
+
+function runInJobPool(fn) {
+  return new Promise((resolve) => {
+    const start = async () => {
+      activeJobCount++;
+      try {
+        await fn();
+      } finally {
+        activeJobCount--;
+        const next = pendingJobs.shift();
+        if (next) next();
+        resolve();
+      }
+    };
+    if (activeJobCount < MAX_CONCURRENT_JOBS) {
+      start();
+    } else {
+      pendingJobs.push(start);
+    }
+  });
+}
+
 async function handleApi(req, res, url) {
   const pathname = url.pathname;
 
@@ -177,14 +203,17 @@ async function handleApi(req, res, url) {
     }
     allowedMediaPaths.add(filePath);
 
+    const skipPreview = Boolean(body.skipPreview);
     if (mediaType === 'image') {
       const analysis = await analyzeImage(filePath);
-      const preview = await generateImagePreviewPair(filePath, {
-        mode: 'auto',
-        autoEnhance: true,
-        upscale: 3,
-        force: false
-      });
+      const preview = skipPreview
+        ? null
+        : await generateImagePreviewPair(filePath, {
+            mode: 'auto',
+            autoEnhance: true,
+            upscale: 3,
+            force: false
+          });
       return sendJson(res, 200, {
         mediaType: 'image',
         filePath,
@@ -203,18 +232,20 @@ async function handleApi(req, res, url) {
     const sampleTs = Math.min(probe.duration * 0.25, Math.max(0, probe.duration - 0.5));
     const reg = watermarkAnalysis.region;
     const initialMode = watermarkAnalysis.recommendedMode || 'reverse-alpha';
-    const preview = await generateVideoPreviewPair(filePath, probe, sampleTs, {
-      mode: 'auto',
-      x: reg.x,
-      y: reg.y,
-      width: reg.width,
-      height: reg.height,
-      logoSize: reg.width,
-      detections: watermarkAnalysis.detections,
-      alphaMap: watermarkAnalysis.alphaMap,
-      alphaGain: watermarkAnalysis.alphaGain || 1.0,
-      logoValue: watermarkAnalysis.logoValue ?? 255
-    });
+    const preview = skipPreview
+      ? null
+      : await generateVideoPreviewPair(filePath, probe, sampleTs, {
+          mode: 'auto',
+          x: reg.x,
+          y: reg.y,
+          width: reg.width,
+          height: reg.height,
+          logoSize: reg.width,
+          detections: watermarkAnalysis.detections,
+          alphaMap: watermarkAnalysis.alphaMap,
+          alphaGain: watermarkAnalysis.alphaGain || 1.0,
+          logoValue: watermarkAnalysis.logoValue ?? 255
+        });
 
     return sendJson(res, 200, {
       mediaType: 'video',
@@ -290,7 +321,7 @@ async function handleApi(req, res, url) {
       const outExt = resolveImageOutExt(filePath, options);
       const outputPath = path.join(OUTPUTS_DIR, `${job.id}_${stem}_clean${outExt}`);
 
-      (async () => {
+      runInJobPool(async () => {
         try {
           jobManager.updateProgress(job.id, { phase: 'processing', percent: 35, message: 'Enhancing quality & removing watermark...' });
           const result = await processImageFile(filePath, outputPath, options);
@@ -302,7 +333,7 @@ async function handleApi(req, res, url) {
         } catch (err) {
           jobManager.failJob(job.id, err);
         }
-      })();
+      });
 
       return sendJson(res, 200, { jobId: job.id });
     }
@@ -317,7 +348,7 @@ async function handleApi(req, res, url) {
       videoOpts.preAnalyzed = cached.watermarkAnalysis;
     }
 
-    (async () => {
+    runInJobPool(async () => {
       try {
         const result = await processVideoFile(filePath, outputPath, {
           ...videoOpts,
@@ -332,7 +363,7 @@ async function handleApi(req, res, url) {
       } catch (err) {
         jobManager.failJob(job.id, err);
       }
-    })();
+    });
 
     return sendJson(res, 200, { jobId: job.id });
   }

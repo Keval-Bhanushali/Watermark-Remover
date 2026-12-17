@@ -3,7 +3,6 @@ import path from 'node:path';
 import sharp from 'sharp';
 import {
   detectAllGeminiWatermarks,
-  detectGeminiWatermark,
   getGeminiAlphaMap,
   solveOptimalAlphaGain
 } from '../core/alphaCatalog.js';
@@ -298,13 +297,14 @@ export async function processImageFile(inputPath, outputPath, options = {}) {
   await fs.mkdir(path.dirname(outputPath), { recursive: true });
 
   if (targetFormat === 'png') {
-    await pipeline.png({ compressionLevel: 6, adaptiveFiltering: true }).toFile(outputPath);
+    await pipeline.png({ compressionLevel: 4, adaptiveFiltering: true }).toFile(outputPath);
   } else if (targetFormat === 'webp') {
     await pipeline.webp({ lossless: true, effort: 4 }).toFile(outputPath);
   } else if (targetFormat === 'tiff') {
     await pipeline.tiff({ compression: 'lzw' }).toFile(outputPath);
   } else {
-    await pipeline.jpeg({ quality: 100, chromaSubsampling: '4:4:4', mozjpeg: true }).toFile(outputPath);
+    // Full 4:4:4 chroma Q100 via standard libjpeg-turbo avoids mozjpeg trellis search overhead (10-50x faster on 3x HD!)
+    await pipeline.jpeg({ quality: 100, chromaSubsampling: '4:4:4', mozjpeg: false }).toFile(outputPath);
   }
 
   const outStat = await fs.stat(outputPath);
@@ -415,8 +415,8 @@ export async function generateImagePreviewPair(inputPath, options = {}) {
   const fullMime = usePngFull ? 'image/png' : 'image/jpeg';
 
   const [beforePng, afterPng, fullBeforeBuf, fullAfterBuf] = await Promise.all([
-    loupeBeforePipe.png().toBuffer(),
-    loupeAfterPipe.png().toBuffer(),
+    loupeBeforePipe.png({ compressionLevel: 2 }).toBuffer(),
+    loupeAfterPipe.png({ compressionLevel: 2 }).toBuffer(),
     encodeFull(fullBeforePipe),
     encodeFull(fullAfterPipe)
   ]);

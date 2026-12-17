@@ -7,7 +7,6 @@ import { spawn } from 'node:child_process';
 import sharp from 'sharp';
 import { detectGeminiWatermark, getGeminiAlphaMap } from '../src/core/alphaCatalog.js';
 import {
-  applyReverseAlpha,
   applySyntheticWatermark,
   computePreservationReport
 } from '../src/core/reverseAlpha.js';
@@ -407,6 +406,7 @@ test('Web server upload, inspect, preview, process, and download flow works end-
   const { port } = server.address();
   const baseUrl = `http://127.0.0.1:${port}`;
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gclean-srv-'));
+  const cleanupFiles = [];
 
   try {
     const rgba = await createRichTestImage(640, 480);
@@ -419,6 +419,7 @@ test('Web server upload, inspect, preview, process, and download flow works end-
       body: pngBuf
     });
     const upJson = await upRes.json();
+    cleanupFiles.push(upJson.filePath);
     assert.equal(upJson.mediaType, 'image');
 
     const inspRes = await fetch(`${baseUrl}/api/inspect`, {
@@ -447,6 +448,7 @@ test('Web server upload, inspect, preview, process, and download flow works end-
       await new Promise((r) => setTimeout(r, 100));
     }
     assert.equal(job.status, 'completed');
+    cleanupFiles.push(job.result?.outputPath);
     assert.equal(job.result.preservation.outsideModifiedPixels, 0);
 
     const dlRes = await fetch(`${baseUrl}${job.result.downloadUrl}`);
@@ -456,6 +458,7 @@ test('Web server upload, inspect, preview, process, and download flow works end-
     assert.equal(meta.width, 640);
     assert.equal(meta.height, 480);
   } finally {
+    await Promise.all(cleanupFiles.filter(Boolean).map((p) => fs.unlink(p).catch(() => {})));
     await fs.rm(tmpDir, { recursive: true, force: true });
     await new Promise((resolve) => server.close(resolve));
   }
@@ -466,6 +469,7 @@ test('WebP upload automatically converts to JPG and applies auto quality enhance
   const { port } = server.address();
   const baseUrl = `http://127.0.0.1:${port}`;
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gclean-webp-'));
+  const cleanupFiles = [];
   try {
     // Dark/flat test image in WebP format
     const rgba = await createRichTestImage(480, 360);
@@ -478,6 +482,7 @@ test('WebP upload automatically converts to JPG and applies auto quality enhance
 
     const upRes = await fetch(`${baseUrl}/api/upload-raw?name=poster.webp`, { method: 'POST', body: webpBuf });
     const upJson = await upRes.json();
+    cleanupFiles.push(upJson.filePath);
 
     const procRes = await fetch(`${baseUrl}/api/process`, {
       method: 'POST',
@@ -496,6 +501,7 @@ test('WebP upload automatically converts to JPG and applies auto quality enhance
       await new Promise((r) => setTimeout(r, 80));
     }
     assert.equal(job.status, 'completed');
+    cleanupFiles.push(job.result?.outputPath);
     assert.equal(job.result.targetFormat, 'jpeg');
     assert.ok(job.result.outputFilename.endsWith('.jpg'), `Expected .jpg output, got ${job.result.outputFilename}`);
     assert.equal(job.result.enhanced, true);
@@ -503,6 +509,7 @@ test('WebP upload automatically converts to JPG and applies auto quality enhance
     const outMeta = await sharp(job.result.outputPath).metadata();
     assert.equal(outMeta.format, 'jpeg');
   } finally {
+    await Promise.all(cleanupFiles.filter(Boolean).map((p) => fs.unlink(p).catch(() => {})));
     await fs.rm(tmpDir, { recursive: true, force: true });
     await new Promise((resolve) => server.close(resolve));
   }
@@ -609,6 +616,7 @@ test('2x and 3x resolution upscale and /api/download-all ZIP batch export work c
   const { port } = server.address();
   const baseUrl = `http://127.0.0.1:${port}`;
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gclean-zip-'));
+  const cleanupFiles = [];
 
   try {
     const rgba = await createRichTestImage(160, 120);
@@ -616,6 +624,7 @@ test('2x and 3x resolution upscale and /api/download-all ZIP batch export work c
 
     const up1 = await (await fetch(`${baseUrl}/api/upload-raw?name=img_a.png`, { method: 'POST', body: pngBuf })).json();
     const up2 = await (await fetch(`${baseUrl}/api/upload-raw?name=img_b.png`, { method: 'POST', body: pngBuf })).json();
+    cleanupFiles.push(up1.filePath, up2.filePath);
 
     const { jobId: id2x } = await (await fetch(`${baseUrl}/api/process`, {
       method: 'POST',
@@ -639,6 +648,7 @@ test('2x and 3x resolution upscale and /api/download-all ZIP batch export work c
     };
 
     const [j2, j3] = await Promise.all([waitJob(id2x), waitJob(id3x)]);
+    cleanupFiles.push(j2.result?.outputPath, j3.result?.outputPath);
     assert.equal(j2.status, 'completed');
     assert.equal(j3.status, 'completed');
     assert.equal(j2.result.width, 320);
@@ -675,6 +685,7 @@ test('2x and 3x resolution upscale and /api/download-all ZIP batch export work c
     assert.equal(prev3.preview.scaleFactor, 3);
     assert.notEqual(prev1.preview.fullAfterDataUrl, prev3.preview.fullAfterDataUrl);
   } finally {
+    await Promise.all(cleanupFiles.filter(Boolean).map((p) => fs.unlink(p).catch(() => {})));
     await fs.rm(tmpDir, { recursive: true, force: true });
     await new Promise((resolve) => server.close(resolve));
   }
@@ -966,6 +977,51 @@ test('Hindi/English-style dark-navy pill straddles with bottom black text and ul
     const hasUpper = res.detectionInfo.regions.some((r) => Math.abs(r.x - regUpper.x) <= 5 && Math.abs(r.y - regUpper.y) <= 5);
     const hasLower = res.detectionInfo.regions.some((r) => Math.abs(r.x - regLower.x) <= 5 && Math.abs(r.y - regLower.y) <= 5);
     assert.ok(hasUpper && hasLower, `Must locate both upper and lower sparkles: ${JSON.stringify(res.detectionInfo.regions)}`);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Full-width dark banner plus bottom black text grazing 80px sparkle tip detects both 80px and 48px sparkles', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gclean-fullbanner-'));
+  try {
+    const W = 1817, H = 2272;
+    const rgba = new Uint8ClampedArray(W * H * 4);
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const i = (y * W + x) * 4;
+        const inBanner = y >= 1915 && y <= 2071;
+        const inBand = y > 2071 && y <= 2125;
+        let r = inBanner ? 11 : (inBand ? 210 : 230);
+        let g = inBanner ? 36 : (inBand ? 225 : 238);
+        let b = inBanner ? 76 : (inBand ? 236 : 244);
+        // Simulate thin black disclaimer strokes grazing the very bottom tip of the upper 80px sparkle
+        if (y >= 2107 && y <= 2110 && x >= 1608 && x <= 1622 && (x % 6 < 2)) {
+          r = 4; g = 6; b = 8;
+        }
+        // White pill headline inside banner (to the left of the sparkle)
+        if (y >= 1965 && y <= 2020 && x >= 1460 && x <= 1560 && (x % 16 < 5)) {
+          r = 248; g = 250; b = 252;
+        }
+        rgba[i] = r; rgba[i + 1] = g; rgba[i + 2] = b; rgba[i + 3] = 255;
+      }
+    }
+
+    const regUpper = { x: 1575, y: 2031, width: 80, height: 80 };
+    const regLower = { x: 1673, y: 2128, width: 48, height: 48 };
+    applySyntheticWatermark(rgba, W, H, regUpper, await getGeminiAlphaMap(80, '96-20260520'), { alphaGain: 1.0, logoValue: 255 });
+    applySyntheticWatermark(rgba, W, H, regLower, await getGeminiAlphaMap(48, '96-20260520'), { alphaGain: 1.0, logoValue: 255 });
+
+    const inPath = path.join(tmpDir, 'fullbanner_dual.webp');
+    const outPath = path.join(tmpDir, 'fullbanner_dual_clean.jpg');
+    await sharp(Buffer.from(rgba.buffer), { raw: { width: W, height: H, channels: 4 } }).webp({ quality: 92 }).toFile(inPath);
+
+    const res = await processImageFile(inPath, outPath, { mode: 'auto', autoEnhance: true, upscale: 1 });
+    assert.equal(res.detectionInfo.detected, true);
+    assert.equal(res.detectionInfo.count, 2, `Should detect BOTH full-banner 80px and corner 48px sparkles, got ${JSON.stringify(res.detectionInfo.regions)}`);
+    const hasUpper = res.detectionInfo.regions.some((r) => Math.abs(r.x - regUpper.x) <= 5 && Math.abs(r.y - regUpper.y) <= 5);
+    const hasLower = res.detectionInfo.regions.some((r) => Math.abs(r.x - regLower.x) <= 5 && Math.abs(r.y - regLower.y) <= 5);
+    assert.ok(hasUpper && hasLower, `Must locate both banner and corner sparkles: ${JSON.stringify(res.detectionInfo.regions)}`);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
